@@ -1,4 +1,6 @@
 import type {
+  BridgeAdapter,
+  BridgeStatusResponse,
   BrowserState,
   BrowserTaskResult,
   CapabilityModule,
@@ -231,4 +233,40 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getMediaJob: (id: string) => requestJson<MediaAsset>(`/api/media/jobs/${id}`),
+
+  getBridgeStatus: () => requestJson<BridgeStatusResponse>("/api/bridge/status"),
+  rotateBridgeToken: () =>
+    requestJson<{ pairing_token: string }>("/api/bridge/token/rotate", { method: "POST" }),
+  updateBridgeSettings: (body: {
+    webhook_url?: string;
+    webhook_secret?: string;
+    rate_limit_ms?: number;
+    send_history?: boolean;
+  }) =>
+    requestJson<BridgeStatusResponse>("/api/bridge/settings", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  saveBridgeAdapter: (body: Partial<BridgeAdapter> & { id: string }) =>
+    requestJson<{ adapters: BridgeAdapter[] }>("/api/bridge/adapters", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  openPlaywrightBridge: (adapter_id: string, url?: string) =>
+    requestJson<Record<string, unknown>>("/api/bridge/playwright/open", {
+      method: "POST",
+      body: JSON.stringify({ adapter_id, url: url || null }),
+    }),
+  closePlaywrightBridge: () =>
+    requestJson<Record<string, unknown>>("/api/bridge/playwright/close", { method: "POST" }),
+  toggleBridgeTab: (targetId: string, enabled: boolean) =>
+    requestJson<Record<string, unknown>>(`/api/bridge/tabs/${encodeURIComponent(targetId)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  testBridgePrompt: (target_model: string, prompt: string) =>
+    requestJson<Record<string, unknown>>("/api/bridge/test", {
+      method: "POST",
+      body: JSON.stringify({ target_model, prompt }),
+    }),
 };

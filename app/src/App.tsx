@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Plug,
+  Radio,
   Settings,
   Video,
 } from "lucide-react";
@@ -18,6 +19,7 @@ import { IntegrationsView } from "./components/IntegrationsView";
 import { KeyVaultView } from "./components/KeyVaultView";
 import { MediaStudioView } from "./components/MediaStudioView";
 import { SettingsView } from "./components/SettingsView";
+import { WebBridgeView } from "./components/WebBridgeView";
 import { STRINGS } from "./i18n";
 import type {
   CapabilityModule,
@@ -113,6 +115,7 @@ export function App() {
     { id: "dashboard", label: t.navDashboard, icon: LayoutDashboard },
     { id: "chat", label: t.navChat, icon: MessageSquare },
     { id: "browser", label: t.navBrowser, icon: Globe },
+    { id: "bridge", label: t.navBridge, icon: Radio },
     { id: "images", label: t.navImages, icon: ImageIcon },
     { id: "videos", label: t.navVideos, icon: Video },
     { id: "keys", label: t.navKeys, icon: KeyRound },
@@ -209,6 +212,10 @@ export function App() {
 
         {tab === "browser" && (
           <BrowserView t={t} models={health?.models ?? []} />
+        )}
+
+        {tab === "bridge" && (
+          <WebBridgeView t={t} onRefreshAll={() => void refreshAll()} />
         )}
 
         {tab === "images" && (

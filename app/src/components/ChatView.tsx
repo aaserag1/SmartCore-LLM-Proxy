@@ -245,6 +245,7 @@ export function ChatView({
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100 focus:border-emerald-500 focus:outline-none"
             >
               <option value="">{t.autoFallback}</option>
+              <option value="web_bridge">{t.webBridgeProvider}</option>
               {configuredProviders.map((p) => (
                 <option key={p.provider} value={p.provider}>
                   {p.label} ({p.key_count})

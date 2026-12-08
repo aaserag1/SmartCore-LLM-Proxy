@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SmartCore Studio Companion</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo">SC</div>
+          <div>
+            <div class="brand-title">SmartCore Companion</div>
+            <div id="statusBadge" class="badge badge-off">Disconnected</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="langBtn" class="ghost-btn" title="Switch Language">EN</button>
+          <button id="settingsToggleBtn" class="ghost-btn" title="Bridge Settings">⚙</button>
+        </div>
+      </header>
+
+      <section id="settingsPanel" class="card hidden">
+        <label class="field">
+          <span data-i18n="studioUrlLabel">رابط SmartCore Studio</span>
+          <input id="studioUrlInput" type="url" dir="ltr" placeholder="http://127.0.0.1:4010" />
+        </label>
+        <label class="field">
+          <span data-i18n="tokenLabel">توكن الربط المحلي (Pairing Token)</span>
+          <input id="tokenInput" type="password" dir="ltr" placeholder="scb_..." />
+        </label>
+        <label class="check-row">
+          <input id="saveChatCheck" type="checkbox" checked />
+          <span data-i18n="saveToChatLabel">حفظ المحادثات في SmartCore Studio</span>
+        </label>
+        <div class="row-actions">
+          <button id="saveConnBtn" class="primary-btn" data-i18n="connectBtn">حفظ والاتصال</button>
+          <button id="refreshBtn" class="ghost-btn" data-i18n="refreshBtn">تحديث</button>
+        </div>
+        <p id="connError" class="error-text hidden"></p>
+      </section>
+
+      <nav class="tabs">
+        <button id="tabCompanionBtn" class="tab-btn active" data-i18n="tabCompanion">
+          مساعد الصفحة
+        </button>
+        <button id="tabBridgeBtn" class="tab-btn" data-i18n="tabBridge">
+          جسر الشات المفتوح
+        </button>
+      </nav>
+
+      <main id="companionView" class="panel">
+        <div class="page-chip">
+          <div id="pageTitleText" class="page-title">—</div>
+          <div id="pageUrlText" class="page-url" dir="ltr"></div>
+        </div>
+
+        <div class="quick-actions">
+          <button class="chip-btn" data-mode="summarize" data-i18n="quickSummarize">
+            تلخيص الصفحة
+          </button>
+          <button class="chip-btn" data-mode="explain" data-i18n="quickExplain">
+            شرح المحدد
+          </button>
+          <button class="chip-btn" data-mode="key_points" data-i18n="quickPoints">
+            أهم النقاط
+          </button>
+        </div>
+
+        <div class="model-row">
+          <span class="label-inline" data-i18n="modelLabel">الموديل:</span>
+          <select id="modelSelect"></select>
+        </div>
+
+        <div id="chatLog" class="chat-log"></div>
+
+        <div class="composer">
+          <textarea
+            id="promptInput"
+            rows="2"
+            data-i18n-placeholder="promptPlaceholder"
+            placeholder="اسأل عن هذه الصفحة أو اكتب أي طلب..."
+          ></textarea>
+          <button id="sendBtn" class="primary-btn" data-i18n="sendBtn">إرسال</button>
+        </div>
+      </main>
+
+      <main id="bridgeView" class="panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <strong data-i18n="currentTabTitle">التبويب الحالي</strong>
+          </div>
+          <div id="bridgeCurrentTitle" class="muted small">—</div>
+          <div class="row-actions" style="margin-top: 8px">
+            <select id="adapterSelect">
+              <option value="">Auto Detect</option>
+              <option value="deepseek">DeepSeek Web</option>
+              <option value="gemini">Gemini Web</option>
+              <option value="chatgpt">ChatGPT Web</option>
+              <option value="claude">Claude Web</option>
+              <option value="qwen">Qwen Chat</option>
+              <option value="huggingchat">HuggingChat</option>
+              <option value="custom">Generic / Custom</option>
+            </select>
+            <button id="attachCurrentBtn" class="primary-btn" data-i18n="attachBtn">
+              ربط التبويب بالجسر
+            </button>
+          </div>
+        </div>
+
+        <div class="card" style="flex: 1; overflow-y: auto">
+          <div class="card-head">
+            <strong data-i18n="attachedListTitle">التبويبات المربوطة</strong>
+          </div>
+          <div id="attachedTabsList" class="tab-list"></div>
+          <p class="hint" data-i18n="bridgeSafetyNote">
+            أي تبويب مربوط يتيح لـ SmartCore إرسال البرومبت واستلام الرد محليًا على جهازك. لو ظهر CAPTCHA أو تسجيل دخول، أكمله يدويًا في التبويب.
+          </p>
+        </div>
+      </main>
+    </div>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

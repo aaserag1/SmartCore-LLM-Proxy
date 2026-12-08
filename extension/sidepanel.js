@@ -1,0 +1,427 @@
+const STRINGS = {
+  ar: {
+    connected: "متصل بـ SmartCore",
+    disconnected: "غير متصل",
+    studioUrlLabel: "رابط SmartCore Studio",
+    tokenLabel: "توكن الربط المحلي (Pairing Token)",
+    saveToChatLabel: "حفظ المحادثات في SmartCore Studio",
+    connectBtn: "حفظ والاتصال",
+    refreshBtn: "تحديث",
+    tabCompanion: "مساعد الصفحة",
+    tabBridge: "جسر الشات المفتوح",
+    quickSummarize: "تلخيص الصفحة",
+    quickExplain: "شرح المحدد",
+    quickPoints: "أهم النقاط",
+    modelLabel: "الموديل:",
+    promptPlaceholder: "اسأل عن هذه الصفحة أو اكتب أي طلب...",
+    sendBtn: "إرسال",
+    currentTabTitle: "التبويب الحالي",
+    attachBtn: "ربط التبويب بالجسر",
+    detachBtn: "فصل",
+    attachedListTitle: "التبويبات المربوطة",
+    bridgeSafetyNote:
+      "أي تبويب مربوط يتيح لـ SmartCore إرسال البرومبت واستلام الرد محليًا على جهازك. لو ظهر CAPTCHA أو تسجيل دخول، أكمله يدويًا في التبويب.",
+    noAttachedTabs: "لا توجد تبويبات مربوطة بعد.",
+    enableBtn: "تفعيل",
+    pauseBtn: "إيقاف مؤقت",
+  },
+  en: {
+    connected: "Connected",
+    disconnected: "Disconnected",
+    studioUrlLabel: "SmartCore Studio URL",
+    tokenLabel: "Local Pairing Token",
+    saveToChatLabel: "Sync chats to SmartCore Studio history",
+    connectBtn: "Save & Connect",
+    refreshBtn: "Refresh",
+    tabCompanion: "Page Companion",
+    tabBridge: "Web Chat Bridge",
+    quickSummarize: "Summarize Page",
+    quickExplain: "Explain Selection",
+    quickPoints: "Key Points",
+    modelLabel: "Model:",
+    promptPlaceholder: "Ask about this page or type a prompt...",
+    sendBtn: "Send",
+    currentTabTitle: "Current Tab",
+    attachBtn: "Attach Tab to Bridge",
+    detachBtn: "Detach",
+    attachedListTitle: "Attached Bridge Tabs",
+    bridgeSafetyNote:
+      "Attached tabs allow local SmartCore Studio to send prompts and receive replies on your machine. Complete any login or CAPTCHA manually inside the tab.",
+    noAttachedTabs: "No attached bridge tabs yet.",
+    enableBtn: "Enable",
+    pauseBtn: "Pause",
+  },
+};
+
+let currentLang = "ar";
+let currentSettings = {
+  studioUrl: "http://127.0.0.1:4010",
+  pairingToken: "",
+  saveToChat: true,
+};
+let activeConversationId = null;
+let currentPageContext = { title: "", url: "", selection: "", page_text: "" };
+let isSending = false;
+
+const el = (id) => document.getElementById(id);
+
+function applyI18n() {
+  const dict = STRINGS[currentLang];
+  document.documentElement.lang = currentLang;
+  document.documentElement.dir = currentLang === "ar" ? "rtl" : "ltr";
+  el("langBtn").textContent = currentLang === "ar" ? "EN" : "ع";
+
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    const key = node.getAttribute("data-i18n");
+    if (key && dict[key]) node.textContent = dict[key];
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+    const key = node.getAttribute("data-i18n-placeholder");
+    if (key && dict[key]) node.setAttribute("placeholder", dict[key]);
+  });
+}
+
+async function fetchModels() {
+  const base = currentSettings.studioUrl.replace(/\/$/, "");
+  const select = el("modelSelect");
+  const prev = select.value;
+  try {
+    const res = await fetch(`${base}/api/health`);
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    const list = Array.isArray(data.models) && data.models.length > 0
+      ? data.models
+      : ["smart-core"];
+    select.innerHTML = "";
+    list.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      select.appendChild(opt);
+    });
+    if (prev && list.includes(prev)) select.value = prev;
+  } catch {
+    if (select.options.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "smart-core";
+      opt.textContent = "smart-core";
+      select.appendChild(opt);
+    }
+  }
+}
+
+async function readActiveTabContext() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) return;
+  el("pageTitleText").textContent = tab.title || "Active Tab";
+  el("pageUrlText").textContent = tab.url || "";
+  el("bridgeCurrentTitle").textContent = `${tab.title || "Tab"} — ${tab.url || ""}`;
+
+  if (tab.url && tab.url.startsWith("http")) {
+    try {
+      const ctx = await chrome.tabs.sendMessage(tab.id, { type: "get_page_context" });
+      if (ctx) {
+        currentPageContext = ctx;
+        el("pageTitleText").textContent = ctx.title || tab.title || "";
+        el("pageUrlText").textContent = ctx.url || tab.url || "";
+      }
+    } catch {
+      currentPageContext = { title: tab.title || "", url: tab.url || "", selection: "", page_text: "" };
+    }
+  }
+}
+
+function updateStatusBadge(connected, errorText = "") {
+  const badge = el("statusBadge");
+  const dict = STRINGS[currentLang];
+  badge.textContent = connected ? dict.connected : dict.disconnected;
+  badge.className = `badge ${connected ? "badge-on" : "badge-off"}`;
+  const errEl = el("connError");
+  if (errorText && !connected) {
+    errEl.textContent = errorText;
+    errEl.classList.remove("hidden");
+  } else {
+    errEl.classList.add("hidden");
+  }
+}
+
+function renderAttachedTabs(attachedTabs) {
+  const listEl = el("attachedTabsList");
+  const dict = STRINGS[currentLang];
+  listEl.innerHTML = "";
+  if (!attachedTabs || attachedTabs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted small";
+    empty.textContent = dict.noAttachedTabs;
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const t of attachedTabs) {
+    const item = document.createElement("div");
+    item.className = "tab-item";
+
+    const info = document.createElement("div");
+    info.style.minWidth = "0";
+    info.style.flex = "1";
+    const title = document.createElement("div");
+    title.className = "page-title";
+    title.textContent = t.title;
+    const sub = document.createElement("div");
+    sub.className = "muted small";
+    sub.textContent = `bridge/ext:${t.tab_id} • ${t.adapter_id}`;
+    info.append(title, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.className = "ghost-btn";
+    toggleBtn.textContent = t.enabled ? dict.pauseBtn : dict.enableBtn;
+    toggleBtn.onclick = async () => {
+      await chrome.runtime.sendMessage({
+        type: "set_tab_attached",
+        tabId: Number(t.tab_id),
+        attached: true,
+        enabled: !t.enabled,
+        adapterId: t.adapter_id,
+      });
+      await refreshBridgeState();
+    };
+
+    const detachBtn = document.createElement("button");
+    detachBtn.className = "ghost-btn";
+    detachBtn.textContent = dict.detachBtn;
+    detachBtn.onclick = async () => {
+      await chrome.runtime.sendMessage({
+        type: "set_tab_attached",
+        tabId: Number(t.tab_id),
+        attached: false,
+      });
+      await refreshBridgeState();
+    };
+
+    actions.append(toggleBtn, detachBtn);
+    item.append(info, actions);
+    listEl.appendChild(item);
+  }
+}
+
+async function refreshBridgeState() {
+  const state = await chrome.runtime.sendMessage({ type: "get_bridge_status" });
+  updateStatusBadge(Boolean(state?.connected), state?.error || "");
+  renderAttachedTabs(state?.attachedTabs || []);
+  await fetchModels();
+}
+
+function appendBubble(role, text, meta = "") {
+  const log = el("chatLog");
+  const node = document.createElement("div");
+  node.className = `msg ${role === "user" ? "msg-user" : "msg-assistant"}`;
+  if (meta) {
+    const m = document.createElement("div");
+    m.className = "msg-meta";
+    m.textContent = meta;
+    node.appendChild(m);
+  }
+  const body = document.createElement("div");
+  body.textContent = text;
+  node.appendChild(body);
+  log.appendChild(node);
+  log.scrollTop = log.scrollHeight;
+  return body;
+}
+
+async function sendCompanion(mode = "ask", customPrompt = "") {
+  if (isSending) return;
+  const promptText = (customPrompt || el("promptInput").value || "").trim();
+  if (!promptText && mode === "ask") return;
+
+  await readActiveTabContext();
+  const dict = STRINGS[currentLang];
+  const displayPrompt =
+    promptText ||
+    (mode === "summarize"
+      ? dict.quickSummarize
+      : mode === "explain"
+      ? dict.quickExplain
+      : dict.quickPoints);
+
+  el("promptInput").value = "";
+  appendBubble("user", displayPrompt);
+  const assistantBody = appendBubble("assistant", "...", el("modelSelect").value);
+
+  isSending = true;
+  el("sendBtn").disabled = true;
+
+  const base = currentSettings.studioUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${base}/api/bridge/companion`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-SmartCore-Bridge-Token": currentSettings.pairingToken,
+      },
+      body: JSON.stringify({
+        mode,
+        prompt: promptText,
+        page_title: currentPageContext.title,
+        page_url: currentPageContext.url,
+        selection: currentPageContext.selection,
+        page_text: currentPageContext.page_text,
+        model: el("modelSelect").value || "smart-core",
+        conversation_id: activeConversationId,
+        save_to_chat: Boolean(currentSettings.saveToChat),
+        stream: true,
+      }),
+    });
+
+    if (!res.ok || !res.body) {
+      const errJson = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(errJson.detail || `HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let fullText = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
+        if (!dataLine) continue;
+        try {
+          const ev = JSON.parse(dataLine.slice(5).trim());
+          if (ev.type === "delta" && typeof ev.content === "string") {
+            fullText += ev.content;
+            assistantBody.textContent = fullText;
+          } else if (ev.type === "done") {
+            if (ev.content) assistantBody.textContent = ev.content;
+            if (ev.conversation_id) activeConversationId = ev.conversation_id;
+          } else if (ev.type === "error") {
+            assistantBody.textContent = `Error: ${ev.message}`;
+          }
+        } catch {}
+      }
+      el("chatLog").scrollTop = el("chatLog").scrollHeight;
+    }
+  } catch (err) {
+    assistantBody.textContent = `Error: ${err.message}`;
+  } finally {
+    isSending = false;
+    el("sendBtn").disabled = false;
+  }
+}
+
+async function init() {
+  const stored = await chrome.storage.local.get([
+    "studioUrl",
+    "pairingToken",
+    "lang",
+    "saveToChat",
+    "pendingCompanionSelection",
+  ]);
+  currentLang = stored.lang || "ar";
+  currentSettings = {
+    studioUrl: stored.studioUrl || "http://127.0.0.1:4010",
+    pairingToken: stored.pairingToken || "",
+    saveToChat: stored.saveToChat !== false,
+  };
+
+  el("studioUrlInput").value = currentSettings.studioUrl;
+  el("tokenInput").value = currentSettings.pairingToken;
+  el("saveChatCheck").checked = currentSettings.saveToChat;
+  if (!currentSettings.pairingToken) {
+    el("settingsPanel").classList.remove("hidden");
+  }
+
+  applyI18n();
+  await readActiveTabContext();
+  if (stored.pendingCompanionSelection) {
+    el("promptInput").value = `Explain:\n${stored.pendingCompanionSelection}`;
+    await chrome.storage.local.remove("pendingCompanionSelection");
+  }
+  await refreshBridgeState();
+
+  el("langBtn").onclick = async () => {
+    currentLang = currentLang === "ar" ? "en" : "ar";
+    await chrome.storage.local.set({ lang: currentLang });
+    applyI18n();
+    await refreshBridgeState();
+  };
+
+  el("settingsToggleBtn").onclick = () => {
+    el("settingsPanel").classList.toggle("hidden");
+  };
+
+  el("saveConnBtn").onclick = async () => {
+    currentSettings = {
+      studioUrl: el("studioUrlInput").value.trim() || "http://127.0.0.1:4010",
+      pairingToken: el("tokenInput").value.trim(),
+      saveToChat: el("saveChatCheck").checked,
+    };
+    await chrome.storage.local.set(currentSettings);
+    await chrome.runtime.sendMessage({ type: "reconnect_bridge" });
+    setTimeout(() => void refreshBridgeState(), 400);
+  };
+
+  el("refreshBtn").onclick = () => void refreshBridgeState();
+
+  el("tabCompanionBtn").onclick = () => {
+    el("tabCompanionBtn").classList.add("active");
+    el("tabBridgeBtn").classList.remove("active");
+    el("companionView").classList.remove("hidden");
+    el("bridgeView").classList.add("hidden");
+  };
+
+  el("tabBridgeBtn").onclick = () => {
+    el("tabBridgeBtn").classList.add("active");
+    el("tabCompanionBtn").classList.remove("active");
+    el("bridgeView").classList.remove("hidden");
+    el("companionView").classList.add("hidden");
+    void readActiveTabContext();
+    void refreshBridgeState();
+  };
+
+  document.querySelectorAll(".chip-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.getAttribute("data-mode") || "ask";
+      void sendCompanion(mode, "");
+    });
+  });
+
+  el("sendBtn").onclick = () => void sendCompanion("ask");
+  el("promptInput").onkeydown = (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      void sendCompanion("ask");
+    }
+  };
+
+  el("attachCurrentBtn").onclick = async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || !tab.url?.startsWith("http")) return;
+    await chrome.runtime.sendMessage({
+      type: "set_tab_attached",
+      tabId: tab.id,
+      attached: true,
+      enabled: true,
+      adapterId: el("adapterSelect").value || undefined,
+    });
+    await refreshBridgeState();
+  };
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg.type === "bridge_ws_state") {
+      updateStatusBadge(Boolean(msg.connected), msg.error || "");
+      void refreshBridgeState();
+    }
+  });
+}
+
+void init();

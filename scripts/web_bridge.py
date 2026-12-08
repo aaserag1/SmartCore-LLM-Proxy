@@ -1,0 +1,1050 @@
+#!/usr/bin/env python3
+"""Local Web Chat Bridge (Extension WebSocket + Persistent Playwright + Outbound Webhooks)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import time
+from typing import Any, AsyncIterator, Mapping
+from urllib.parse import urlparse
+import uuid
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from browser_agent import BrowserSessionManager, validate_browser_url  # noqa: E402
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
+    "deepseek": {
+        "id": "deepseek",
+        "name": "DeepSeek Web",
+        "url": "https://chat.deepseek.com",
+        "host_patterns": ["chat.deepseek.com"],
+        "input_selectors": [
+            "textarea#chat-input",
+            "textarea[placeholder*='DeepSeek' i]",
+            "textarea",
+            "[contenteditable='true'][role='textbox']",
+        ],
+        "send_selectors": [
+            "div[role='button'][aria-disabled='false']:has(svg)",
+            "button[aria-label*='Send' i]",
+            "button[type='submit']",
+        ],
+        "response_selectors": [
+            ".ds-markdown",
+            "[data-testid='assistant-message']",
+            ".fbb737a4",
+        ],
+        "stop_selectors": [
+            "[aria-label*='Stop' i]",
+            "button:has-text('Stop')",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+    "gemini": {
+        "id": "gemini",
+        "name": "Gemini Web",
+        "url": "https://gemini.google.com/app",
+        "host_patterns": ["gemini.google.com"],
+        "input_selectors": [
+            "rich-textarea div[contenteditable='true']",
+            "div[contenteditable='true'][aria-label*='prompt' i]",
+            "textarea",
+            "[contenteditable='true']",
+        ],
+        "send_selectors": [
+            "button[aria-label*='Send' i]",
+            "button.send-button",
+            "button[mattooltip*='Send' i]",
+        ],
+        "response_selectors": [
+            "model-response message-content",
+            ".model-response-text",
+            "message-content",
+        ],
+        "stop_selectors": [
+            "button[aria-label*='Stop' i]",
+            "mat-icon[fonticon='stop']",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+    "chatgpt": {
+        "id": "chatgpt",
+        "name": "ChatGPT Web",
+        "url": "https://chatgpt.com",
+        "host_patterns": ["chatgpt.com", "chat.openai.com"],
+        "input_selectors": [
+            "#prompt-textarea",
+            "div[contenteditable='true']#prompt-textarea",
+            "textarea[data-id='root']",
+            "textarea",
+        ],
+        "send_selectors": [
+            "button[data-testid='send-button']",
+            "button[aria-label*='Send' i]",
+        ],
+        "response_selectors": [
+            "[data-message-author-role='assistant'] .markdown",
+            "[data-message-author-role='assistant']",
+        ],
+        "stop_selectors": [
+            "button[data-testid='stop-button']",
+            "button[aria-label*='Stop' i]",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+    "claude": {
+        "id": "claude",
+        "name": "Claude Web",
+        "url": "https://claude.ai/new",
+        "host_patterns": ["claude.ai"],
+        "input_selectors": [
+            "div[contenteditable='true'].ProseMirror",
+            "fieldset div[contenteditable='true']",
+            "textarea",
+        ],
+        "send_selectors": [
+            "button[aria-label*='Send' i]",
+            "fieldset button[type='button']:not([disabled])",
+        ],
+        "response_selectors": [
+            ".font-claude-response",
+            "[data-is-streaming] .font-claude-message",
+            ".font-claude-message",
+        ],
+        "stop_selectors": [
+            "button[aria-label*='Stop' i]",
+            "[data-is-streaming='true']",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+    "qwen": {
+        "id": "qwen",
+        "name": "Qwen Chat",
+        "url": "https://chat.qwen.ai",
+        "host_patterns": ["chat.qwen.ai", "qianwen.aliyun.com"],
+        "input_selectors": [
+            "textarea#chat-input",
+            "textarea[placeholder*='Ask' i]",
+            "textarea",
+            "[contenteditable='true']",
+        ],
+        "send_selectors": [
+            "button[id*='send' i]",
+            "button[aria-label*='Send' i]",
+            "button[type='submit']",
+        ],
+        "response_selectors": [
+            ".qwen-markdown",
+            "[class*='assistant' i] .markdown",
+            ".markdown-body",
+        ],
+        "stop_selectors": [
+            "button[aria-label*='Stop' i]",
+            "[class*='stop' i]",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+    "huggingchat": {
+        "id": "huggingchat",
+        "name": "HuggingChat",
+        "url": "https://huggingface.co/chat",
+        "host_patterns": ["huggingface.co/chat"],
+        "input_selectors": [
+            "textarea[placeholder*='Ask anything' i]",
+            "textarea",
+        ],
+        "send_selectors": [
+            "button[type='submit']",
+            "button[name='submit']",
+        ],
+        "response_selectors": [
+            "[data-message-role='assistant'] .prose",
+            ".prose",
+        ],
+        "stop_selectors": [
+            "button:has-text('Stop generating')",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+    "custom": {
+        "id": "custom",
+        "name": "Generic Web Chat",
+        "url": "https://example.com",
+        "host_patterns": [],
+        "input_selectors": [
+            "textarea:not([disabled])",
+            "[contenteditable='true'][role='textbox']",
+            "div[contenteditable='true']",
+            "input[type='text']",
+        ],
+        "send_selectors": [
+            "button[data-testid*='send' i]",
+            "button[aria-label*='Send' i]",
+            "button[type='submit']",
+        ],
+        "response_selectors": [
+            "[data-message-author-role='assistant']",
+            "[data-role='assistant']",
+            ".assistant-message",
+            ".markdown-body",
+            "article",
+        ],
+        "stop_selectors": [
+            "button[data-testid='stop-button']",
+            "button[aria-label*='Stop' i]",
+        ],
+        "submit_on_enter": True,
+        "builtin": True,
+    },
+}
+
+_CHALLENGE_PHRASES = (
+    "verify you are human",
+    "verify that you are human",
+    "just a moment",
+    "checking your browser before accessing",
+    "human verification",
+    "complete the security check",
+    "confirm you're not a robot",
+    "i am not a robot",
+    "attention required! | cloudflare",
+)
+
+_LOGIN_URL_HINTS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/auth/",
+    "accounts.google.com/",
+)
+
+
+def get_bridge_config_path(project_root: Path | None = None) -> Path:
+    data_dir = os.environ.get("SMARTCORE_DATA_DIR", "").strip()
+    root = project_root or (Path(data_dir) if data_dir else PROJECT_ROOT)
+    return root / ".smartcore" / "bridge_config.json"
+
+
+def get_extension_dir(project_root: Path = PROJECT_ROOT) -> Path:
+    override = os.environ.get("SMARTCORE_EXTENSION_DIR", "").strip()
+    candidates = [
+        *( [Path(override)] if override else [] ),
+        project_root / "extension",
+        PROJECT_ROOT / "extension",
+        Path(__file__).resolve().parent.parent / "extension",
+    ]
+    if getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        candidates.extend(
+            [
+                exe_parent.parent.parent / "extension",
+                exe_parent.parent / "extension",
+            ]
+        )
+    for candidate in candidates:
+        if (candidate / "manifest.json").is_file():
+            return candidate
+    return candidates[0]
+
+
+def detect_site_adapter_id(
+    url: str,
+    adapters: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """Identify the best matching adapter id for a given tab URL."""
+    registry = adapters or DEFAULT_WEB_ADAPTERS
+    lower_url = url.strip().lower()
+    if not lower_url:
+        return "custom"
+    parsed = urlparse(lower_url if "://" in lower_url else f"https://{lower_url}")
+    host_and_path = f"{parsed.netloc}{parsed.path}"
+    for adapter_id, spec in registry.items():
+        if adapter_id == "custom":
+            continue
+        patterns = spec.get("host_patterns") or []
+        for pattern in patterns:
+            pat = str(pattern).strip().lower()
+            if pat and (pat in parsed.netloc or pat in host_and_path):
+                return str(adapter_id)
+    return "custom"
+
+
+def detect_human_gate(
+    *,
+    title: str = "",
+    url: str = "",
+    body_text: str = "",
+    has_password_input: bool = False,
+    challenge_markers: list[str] | tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """Detect login walls or human verification gates so automation pauses for the user."""
+    if challenge_markers:
+        return (
+            True,
+            "Human verification / anti-bot check detected ("
+            + ", ".join(str(m) for m in challenge_markers[:3])
+            + "). Complete verification directly in the browser window and retry.",
+        )
+
+    lowered_title = title.strip().lower()
+    lowered_body = body_text[:2500].strip().lower()
+    combined = f"{lowered_title}\n{lowered_body}"
+    for phrase in _CHALLENGE_PHRASES:
+        if phrase in combined:
+            return (
+                True,
+                f"Human verification gate detected ({phrase!r}). Complete it directly in the browser window and retry.",
+            )
+
+    if has_password_input:
+        return (
+            True,
+            "Sign-in form detected in this browser tab. Log in directly in the browser window and retry.",
+        )
+
+    lowered_url = url.strip().lower()
+    if any(hint in lowered_url for hint in _LOGIN_URL_HINTS) and (
+        "sign in" in combined or "log in" in combined or "continue with" in combined
+    ):
+        return (
+            True,
+            "Authentication page detected. Sign in directly inside your browser tab first.",
+        )
+
+    return False, ""
+
+
+def format_messages_for_web_chat(
+    messages: list[dict[str, str]],
+    *,
+    send_history: bool = True,
+) -> str:
+    """Format OpenAI-style chat messages for a single web chat prompt input."""
+    cleaned = [
+        {
+            "role": str(m.get("role", "user")).strip().lower(),
+            "content": str(m.get("content", "")).strip(),
+        }
+        for m in messages
+        if str(m.get("content", "")).strip()
+    ]
+    if not cleaned:
+        return ""
+
+    system_notes = [m["content"] for m in cleaned if m["role"] == "system"]
+    convo = [m for m in cleaned if m["role"] in ("user", "assistant")]
+    if not convo:
+        return "\n\n".join(system_notes)
+
+    if not send_history or len(convo) == 1:
+        latest = convo[-1]["content"]
+        if system_notes:
+            sys_block = "\n".join(system_notes)[:1200]
+            return f"[System Instructions]\n{sys_block}\n\n{latest}"
+        return latest
+
+    lines: list[str] = []
+    if system_notes:
+        lines.append("[System Instructions]\n" + "\n".join(system_notes)[:1200])
+    prior = convo[:-1][-6:]
+    if prior:
+        history_parts = []
+        for turn in prior:
+            speaker = "User" if turn["role"] == "user" else "Assistant"
+            history_parts.append(f"{speaker}: {turn['content'][:1500]}")
+        lines.append("[Conversation Context]\n" + "\n\n".join(history_parts))
+    lines.append("[Current Request]\n" + convo[-1]["content"])
+    return "\n\n".join(lines)
+
+
+class BridgeConfigStore:
+    """Persistent settings, pairing token, custom adapters, and outbound webhook config."""
+
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.config_path = config_path or get_bridge_config_path()
+
+    def load(self) -> dict[str, Any]:
+        default_cfg = {
+            "pairing_token": f"scb_{secrets.token_urlsafe(24)}",
+            "webhook_url": "",
+            "webhook_secret": "",
+            "rate_limit_ms": 1500,
+            "send_history": True,
+            "custom_adapters": {},
+        }
+        if not self.config_path.is_file():
+            self._save_raw(default_cfg)
+            return default_cfg
+
+        try:
+            loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self._save_raw(default_cfg)
+            return default_cfg
+
+        if not isinstance(loaded, dict):
+            loaded = {}
+        merged = {**default_cfg, **loaded}
+        if not str(merged.get("pairing_token", "")).strip():
+            merged["pairing_token"] = default_cfg["pairing_token"]
+            self._save_raw(merged)
+        if not isinstance(merged.get("custom_adapters"), dict):
+            merged["custom_adapters"] = {}
+        merged["rate_limit_ms"] = max(250, min(int(merged.get("rate_limit_ms", 1500)), 30000))
+        merged["send_history"] = bool(merged.get("send_history", True))
+        return merged
+
+    def _save_raw(self, payload: dict[str, Any]) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    def update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        current = self.load()
+        if "webhook_url" in patch:
+            raw_url = str(patch["webhook_url"] or "").strip()
+            current["webhook_url"] = validate_browser_url(raw_url) if raw_url else ""
+        if "webhook_secret" in patch:
+            current["webhook_secret"] = str(patch["webhook_secret"] or "").strip()
+        if "rate_limit_ms" in patch and patch["rate_limit_ms"] is not None:
+            current["rate_limit_ms"] = max(250, min(int(patch["rate_limit_ms"]), 30000))
+        if "send_history" in patch and patch["send_history"] is not None:
+            current["send_history"] = bool(patch["send_history"])
+        self._save_raw(current)
+        return current
+
+    def rotate_token(self) -> str:
+        current = self.load()
+        token = f"scb_{secrets.token_urlsafe(24)}"
+        current["pairing_token"] = token
+        self._save_raw(current)
+        return token
+
+    def verify_token(self, candidate: str | None) -> bool:
+        if not candidate:
+            return False
+        expected = str(self.load().get("pairing_token", "")).strip()
+        if not expected:
+            return False
+        return hmac.compare_digest(expected, candidate.strip())
+
+    def get_adapters(self) -> dict[str, dict[str, Any]]:
+        cfg = self.load()
+        merged = {k: dict(v) for k, v in DEFAULT_WEB_ADAPTERS.items()}
+        for adapter_id, custom_spec in cfg.get("custom_adapters", {}).items():
+            if not isinstance(custom_spec, dict):
+                continue
+            clean_id = str(adapter_id).strip().lower()
+            if not clean_id:
+                continue
+            base = dict(merged.get(clean_id, DEFAULT_WEB_ADAPTERS["custom"]))
+            base.update(custom_spec)
+            base["id"] = clean_id
+            base["builtin"] = clean_id in DEFAULT_WEB_ADAPTERS
+            merged[clean_id] = base
+        return merged
+
+    def save_adapter(self, adapter_id: str, spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        clean_id = "".join(
+            ch for ch in adapter_id.strip().lower() if ch.isalnum() or ch in ("-", "_")
+        )
+        if not clean_id:
+            raise ValueError("Adapter ID must contain letters or digits.")
+        current = self.load()
+        custom = dict(current.get("custom_adapters", {}))
+        existing = dict(
+            DEFAULT_WEB_ADAPTERS.get(clean_id, DEFAULT_WEB_ADAPTERS["custom"])
+        )
+        existing.update(custom.get(clean_id, {}))
+        url_val = str(spec.get("url") or existing.get("url") or "https://example.com").strip()
+        existing.update(
+            {
+                "id": clean_id,
+                "name": str(spec.get("name") or existing.get("name") or clean_id).strip(),
+                "url": validate_browser_url(url_val),
+                "host_patterns": [
+                    str(p).strip()
+                    for p in (spec.get("host_patterns") or existing.get("host_patterns") or [])
+                    if str(p).strip()
+                ],
+                "input_selectors": [
+                    str(s).strip()
+                    for s in (spec.get("input_selectors") or existing.get("input_selectors") or [])
+                    if str(s).strip()
+                ],
+                "send_selectors": [
+                    str(s).strip()
+                    for s in (spec.get("send_selectors") or existing.get("send_selectors") or [])
+                    if str(s).strip()
+                ],
+                "response_selectors": [
+                    str(s).strip()
+                    for s in (spec.get("response_selectors") or existing.get("response_selectors") or [])
+                    if str(s).strip()
+                ],
+                "stop_selectors": [
+                    str(s).strip()
+                    for s in (spec.get("stop_selectors") or existing.get("stop_selectors") or [])
+                    if str(s).strip()
+                ],
+                "submit_on_enter": bool(spec.get("submit_on_enter", existing.get("submit_on_enter", True))),
+            }
+        )
+        custom[clean_id] = existing
+        current["custom_adapters"] = custom
+        self._save_raw(current)
+        return self.get_adapters()
+
+
+@dataclass
+class BridgeTabState:
+    tab_id: str
+    conn_id: str
+    title: str
+    url: str
+    adapter_id: str
+    enabled: bool = True
+    status: str = "ready"
+    last_error: str = ""
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @property
+    def target_id(self) -> str:
+        return f"ext:{self.tab_id}"
+
+    @property
+    def model_id(self) -> str:
+        return f"bridge/{self.target_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.target_id,
+            "model_id": self.model_id,
+            "source": "extension",
+            "tab_id": self.tab_id,
+            "conn_id": self.conn_id,
+            "title": self.title,
+            "url": self.url,
+            "adapter_id": self.adapter_id,
+            "enabled": self.enabled,
+            "status": self.status,
+            "last_error": self.last_error,
+            "updated_at": self.updated_at,
+        }
+
+
+class WebBridgeManager:
+    """Coordinate Chrome/Edge Extension tabs, Persistent Playwright sessions, and Webhooks."""
+
+    def __init__(
+        self,
+        *,
+        browser_manager: BrowserSessionManager,
+        config_path: Path | None = None,
+        project_root: Path = PROJECT_ROOT,
+    ) -> None:
+        self.browser_manager = browser_manager
+        self.project_root = project_root
+        self.store = BridgeConfigStore(config_path or get_bridge_config_path(project_root))
+        self._connections: dict[str, Any] = {}
+        self._tabs: dict[str, BridgeTabState] = {}
+        self._pending: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self._target_locks: dict[str, asyncio.Lock] = {}
+        self._last_sent_at: dict[str, float] = {}
+        self._events: deque[dict[str, Any]] = deque(maxlen=40)
+        self._pw_adapter_id: str = "deepseek"
+        self._pw_status: str = "idle"
+        self._pw_error: str = ""
+
+    def _record_event(self, event_type: str, summary: str, *, ok: bool = True) -> None:
+        self._events.appendleft(
+            {
+                "id": uuid.uuid4().hex[:10],
+                "type": event_type,
+                "summary": summary,
+                "ok": ok,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    def _lock_for(self, target_id: str) -> asyncio.Lock:
+        lock = self._target_locks.get(target_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._target_locks[target_id] = lock
+        return lock
+
+    async def register_connection(self, conn_id: str, websocket: Any) -> None:
+        self._connections[conn_id] = websocket
+        self._record_event("extension_connected", f"Browser extension client {conn_id} connected.")
+
+    async def unregister_connection(self, conn_id: str) -> None:
+        self._connections.pop(conn_id, None)
+        removed_ids = [
+            tid for tid, tab in self._tabs.items() if tab.conn_id == conn_id
+        ]
+        for tid in removed_ids:
+            self._tabs.pop(tid, None)
+        if removed_ids:
+            self._record_event(
+                "extension_disconnected",
+                f"Extension {conn_id} disconnected ({len(removed_ids)} tab(s) cleared).",
+                ok=False,
+            )
+
+    def handle_ws_message(self, conn_id: str, payload: dict[str, Any]) -> None:
+        msg_type = str(payload.get("type", "")).strip()
+        adapters = self.store.get_adapters()
+
+        if msg_type == "register_tabs":
+            tabs_raw = payload.get("tabs") or []
+            # Remove prior tabs from this connection unless refreshed in this snapshot
+            for key in [k for k, t in self._tabs.items() if t.conn_id == conn_id]:
+                self._tabs.pop(key, None)
+            if isinstance(tabs_raw, list):
+                for item in tabs_raw:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_tab_id = str(item.get("tab_id") or "").strip()
+                    url = str(item.get("url") or "").strip()
+                    if not raw_tab_id or not url:
+                        continue
+                    adapter_id = str(
+                        item.get("adapter_id") or detect_site_adapter_id(url, adapters)
+                    ).strip().lower()
+                    tab = BridgeTabState(
+                        tab_id=raw_tab_id,
+                        conn_id=conn_id,
+                        title=str(item.get("title") or url)[:120],
+                        url=url,
+                        adapter_id=adapter_id if adapter_id in adapters else "custom",
+                        enabled=bool(item.get("enabled", True)),
+                        status=str(item.get("status") or "ready"),
+                    )
+                    self._tabs[tab.target_id] = tab
+            return
+
+        if msg_type in ("prompt_delta", "prompt_done", "prompt_needs_human", "prompt_error"):
+            request_id = str(payload.get("request_id") or "").strip()
+            queue = self._pending.get(request_id)
+            if queue is not None:
+                queue.put_nowait(payload)
+
+    def toggle_tab(self, target_id: str, enabled: bool) -> dict[str, Any]:
+        tab = self._tabs.get(target_id)
+        if tab is None:
+            raise ValueError(f"Bridge tab {target_id!r} is not connected.")
+        tab.enabled = bool(enabled)
+        tab.updated_at = datetime.now(timezone.utc).isoformat()
+        return tab.to_dict()
+
+    def list_targets(self) -> list[dict[str, Any]]:
+        targets: list[dict[str, Any]] = []
+        for tab in self._tabs.values():
+            targets.append(tab.to_dict())
+
+        pw = self.browser_manager.persistent_status()
+        if pw.get("active"):
+            adapters = self.store.get_adapters()
+            detected = detect_site_adapter_id(pw.get("url", ""), adapters)
+            adapter_id = self._pw_adapter_id if self._pw_adapter_id in adapters else detected
+            targets.append(
+                {
+                    "id": f"pw:{adapter_id}",
+                    "model_id": f"bridge/pw:{adapter_id}",
+                    "source": "playwright",
+                    "tab_id": "persistent",
+                    "conn_id": "playwright",
+                    "title": pw.get("title") or f"Playwright ({adapter_id})",
+                    "url": pw.get("url", ""),
+                    "adapter_id": adapter_id,
+                    "enabled": True,
+                    "status": self._pw_status,
+                    "last_error": self._pw_error,
+                    "updated_at": pw.get("updated_at", ""),
+                }
+            )
+        return targets
+
+    def get_available_bridge_models(self) -> list[str]:
+        targets = [t for t in self.list_targets() if t.get("enabled", True)]
+        if not targets:
+            return []
+        models = ["bridge/auto"]
+        for t in targets:
+            mid = str(t["model_id"])
+            if mid not in models:
+                models.append(mid)
+        return models
+
+    def status(self, *, studio_port: int = 4010) -> dict[str, Any]:
+        cfg = self.store.load()
+        adapters = self.store.get_adapters()
+        targets = self.list_targets()
+        pw_state = self.browser_manager.persistent_status()
+        pw_state["adapter_id"] = self._pw_adapter_id
+        pw_state["bridge_status"] = self._pw_status
+        pw_state["last_error"] = self._pw_error
+
+        return {
+            "pairing_token": cfg["pairing_token"],
+            "ws_url": f"ws://127.0.0.1:{studio_port}/api/bridge/ws",
+            "extension_dir": str(get_extension_dir(self.project_root)),
+            "webhook_url": cfg.get("webhook_url", ""),
+            "webhook_secret_configured": bool(cfg.get("webhook_secret")),
+            "rate_limit_ms": cfg["rate_limit_ms"],
+            "send_history": cfg["send_history"],
+            "connected_extensions": len(self._connections),
+            "targets": targets,
+            "bridge_models": self.get_available_bridge_models(),
+            "playwright": pw_state,
+            "adapters": list(adapters.values()),
+            "recent_events": list(self._events),
+        }
+
+    async def open_persistent_session(
+        self,
+        *,
+        adapter_id: str = "deepseek",
+        url: str | None = None,
+    ) -> dict[str, Any]:
+        adapters = self.store.get_adapters()
+        chosen_id = adapter_id.strip().lower() or "custom"
+        adapter = adapters.get(chosen_id, adapters["custom"])
+        target_url = (url or "").strip() or str(adapter["url"])
+        state = await self.browser_manager.open_persistent(target_url)
+        detected = detect_site_adapter_id(state.get("url", target_url), adapters)
+        self._pw_adapter_id = chosen_id if chosen_id != "custom" else detected
+        self._pw_status = "ready"
+        self._pw_error = ""
+        self._record_event("playwright_opened", f"Persistent browser opened {state.get('url', target_url)}.")
+        return {**state, "adapter_id": self._pw_adapter_id}
+
+    async def close_persistent_session(self) -> dict[str, Any]:
+        state = await self.browser_manager.close_persistent()
+        self._pw_status = "idle"
+        self._pw_error = ""
+        self._record_event("playwright_closed", "Persistent bridge browser closed (profile kept).")
+        return state
+
+    def _resolve_target(self, requested_model: str) -> dict[str, Any]:
+        name = requested_model.strip()
+        if name.startswith("bridge/"):
+            selector = name[len("bridge/") :].strip()
+        else:
+            selector = name
+
+        enabled_targets = [t for t in self.list_targets() if t.get("enabled", True)]
+        if not enabled_targets:
+            raise RuntimeError(
+                "No Web Chat Bridge tab is active. Pair a tab in the SmartCore Browser Extension or open a Playwright Web Chat window first."
+            )
+
+        if not selector or selector == "auto":
+            # Prefer ready extension tabs first, then persistent Playwright session
+            ext_ready = [
+                t for t in enabled_targets if t["source"] == "extension" and t["status"] == "ready"
+            ]
+            if ext_ready:
+                return ext_ready[0]
+            return enabled_targets[0]
+
+        for t in enabled_targets:
+            if t["id"] == selector or t["model_id"] == name:
+                return t
+        for t in enabled_targets:
+            if t["adapter_id"] == selector:
+                return t
+
+        raise RuntimeError(
+            f"Requested bridge target {requested_model!r} is not connected or paused."
+        )
+
+    async def dispatch_webhook(self, event_name: str, payload: dict[str, Any]) -> None:
+        cfg = self.store.load()
+        webhook_url = str(cfg.get("webhook_url") or "").strip()
+        if not webhook_url:
+            return
+        try:
+            import httpx
+
+            body_dict = {
+                "event": event_name,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **payload,
+            }
+            raw_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            secret = str(cfg.get("webhook_secret") or "").strip()
+            if secret:
+                sig = hmac.new(secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
+                headers["X-SmartCore-Signature"] = f"sha256={sig}"
+
+            parsed_wh = urlparse(webhook_url)
+            is_loopback = (parsed_wh.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0, connect=3.0),
+                trust_env=not is_loopback,
+            ) as client:
+                resp = await client.post(webhook_url, content=raw_bytes, headers=headers)
+            self._record_event(
+                "webhook_sent",
+                f"Webhook {event_name} -> {webhook_url} (HTTP {resp.status_code})",
+                ok=200 <= resp.status_code < 300,
+            )
+        except Exception as exc:
+            self._record_event(
+                "webhook_failed",
+                f"Webhook {event_name} failed: {type(exc).__name__}: {exc}",
+                ok=False,
+            )
+
+    async def stream_prompt(
+        self,
+        *,
+        requested_model: str,
+        messages: list[dict[str, str]],
+        timeout_s: float = 120.0,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Route a chat prompt to an active Extension tab or Persistent Playwright chat."""
+        cfg = self.store.load()
+        adapters = self.store.get_adapters()
+        try:
+            target = self._resolve_target(requested_model)
+        except RuntimeError as exc:
+            yield {"type": "error", "message": str(exc)}
+            return
+
+        prompt = format_messages_for_web_chat(
+            messages,
+            send_history=bool(cfg.get("send_history", True)),
+        )
+        if not prompt:
+            yield {"type": "error", "message": "Prompt cannot be empty."}
+            return
+
+        target_id = str(target["id"])
+        adapter_id = str(target.get("adapter_id") or "custom")
+        adapter = adapters.get(adapter_id, adapters["custom"])
+        rate_limit_s = float(cfg.get("rate_limit_ms", 1500)) / 1000.0
+
+        async with self._lock_for(target_id):
+            last_t = self._last_sent_at.get(target_id, 0.0)
+            wait_s = rate_limit_s - (time.monotonic() - last_t)
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+
+            t0 = time.perf_counter()
+            yield {
+                "type": "meta",
+                "model_used": target["model_id"],
+                "provider": "web_bridge",
+                "key_label": target_id,
+                "is_fallback": False,
+            }
+
+            if target["source"] == "extension":
+                ws = self._connections.get(str(target["conn_id"]))
+                if ws is None:
+                    yield {
+                        "type": "error",
+                        "message": "Browser extension connection closed before sending prompt.",
+                    }
+                    return
+
+                request_id = uuid.uuid4().hex[:14]
+                queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                self._pending[request_id] = queue
+                tab_state = self._tabs.get(target_id)
+                if tab_state:
+                    tab_state.status = "busy"
+
+                accumulated = ""
+                try:
+                    await ws.send_json(
+                        {
+                            "type": "prompt_request",
+                            "request_id": request_id,
+                            "tab_id": target["tab_id"],
+                            "adapter": adapter,
+                            "prompt": prompt,
+                        }
+                    )
+                    deadline = time.monotonic() + timeout_s
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("Timed out waiting for response from browser tab.")
+                        msg = await asyncio.wait_for(queue.get(), timeout=min(remaining, 45.0))
+                        mtype = str(msg.get("type", ""))
+                        if mtype == "prompt_delta":
+                            piece = str(msg.get("content") or "")
+                            if piece:
+                                accumulated += piece
+                                deadline = max(deadline, time.monotonic() + 30.0)
+                                yield {"type": "delta", "content": piece}
+                        elif mtype == "prompt_done":
+                            final_text = str(msg.get("content") or accumulated)
+                            if len(final_text) > len(accumulated):
+                                extra = final_text[len(accumulated) :]
+                                accumulated = final_text
+                                yield {"type": "delta", "content": extra}
+                            latency_ms = (time.perf_counter() - t0) * 1000.0
+                            self._last_sent_at[target_id] = time.monotonic()
+                            if tab_state:
+                                tab_state.status = "ready"
+                                tab_state.last_error = ""
+                            self._record_event(
+                                "bridge_chat_ok",
+                                f"{target['model_id']} replied ({len(accumulated)} chars, {round(latency_ms)}ms).",
+                            )
+                            await self.dispatch_webhook(
+                                "chat.completed",
+                                {
+                                    "target_id": target_id,
+                                    "model": target["model_id"],
+                                    "prompt_preview": prompt[:240],
+                                    "response": accumulated,
+                                    "latency_ms": round(latency_ms, 1),
+                                },
+                            )
+                            yield {
+                                "type": "done",
+                                "content": accumulated,
+                                "model_used": target["model_id"],
+                                "provider": "web_bridge",
+                                "key_label": target_id,
+                                "is_fallback": False,
+                                "latency_ms": round(latency_ms, 1),
+                                "total_tokens": 0,
+                            }
+                            return
+                        elif mtype == "prompt_needs_human":
+                            reason = str(
+                                msg.get("message")
+                                or "Login or human verification is required in the browser tab."
+                            )
+                            if tab_state:
+                                tab_state.status = "needs_human_action"
+                                tab_state.last_error = reason
+                            self._record_event("bridge_needs_human", reason, ok=False)
+                            await self.dispatch_webhook(
+                                "bridge.needs_human",
+                                {"target_id": target_id, "reason": reason},
+                            )
+                            yield {"type": "error", "message": reason}
+                            return
+                        elif mtype == "prompt_error":
+                            err = str(msg.get("message") or "Extension bridge failed.")
+                            if tab_state:
+                                tab_state.status = "error"
+                                tab_state.last_error = err
+                            self._record_event("bridge_error", err, ok=False)
+                            yield {"type": "error", "message": err}
+                            return
+                except Exception as exc:
+                    err_msg = f"Extension bridge error: {exc}"
+                    if tab_state:
+                        tab_state.status = "error"
+                        tab_state.last_error = err_msg
+                    self._record_event("bridge_error", err_msg, ok=False)
+                    yield {"type": "error", "message": err_msg}
+                    return
+                finally:
+                    self._pending.pop(request_id, None)
+                    if tab_state and tab_state.status == "busy":
+                        tab_state.status = "ready"
+
+            # Persistent Playwright Web Chat path
+            self._pw_status = "busy"
+            accumulated = ""
+            try:
+                async for ev in self.browser_manager.prompt_persistent_chat(
+                    prompt=prompt,
+                    adapter=adapter,
+                    timeout_s=timeout_s,
+                    gate_detector=detect_human_gate,
+                ):
+                    if ev["type"] == "delta":
+                        piece = str(ev.get("content") or "")
+                        if piece:
+                            accumulated += piece
+                            yield {"type": "delta", "content": piece}
+                    elif ev["type"] == "done":
+                        accumulated = str(ev.get("content") or accumulated)
+                        latency_ms = (time.perf_counter() - t0) * 1000.0
+                        self._last_sent_at[target_id] = time.monotonic()
+                        self._pw_status = "ready"
+                        self._pw_error = ""
+                        self._record_event(
+                            "bridge_chat_ok",
+                            f"{target['model_id']} replied ({len(accumulated)} chars, {round(latency_ms)}ms).",
+                        )
+                        await self.dispatch_webhook(
+                            "chat.completed",
+                            {
+                                "target_id": target_id,
+                                "model": target["model_id"],
+                                "prompt_preview": prompt[:240],
+                                "response": accumulated,
+                                "latency_ms": round(latency_ms, 1),
+                            },
+                        )
+                        yield {
+                            "type": "done",
+                            "content": accumulated,
+                            "model_used": target["model_id"],
+                            "provider": "web_bridge",
+                            "key_label": target_id,
+                            "is_fallback": False,
+                            "latency_ms": round(latency_ms, 1),
+                            "total_tokens": 0,
+                        }
+                        return
+                    elif ev["type"] == "error":
+                        code = str(ev.get("code") or "error")
+                        msg = str(ev.get("message") or "Playwright bridge error.")
+                        self._pw_status = (
+                            "needs_human_action" if code == "needs_human_action" else "error"
+                        )
+                        self._pw_error = msg
+                        self._record_event("bridge_" + code, msg, ok=False)
+                        if code == "needs_human_action":
+                            await self.dispatch_webhook(
+                                "bridge.needs_human",
+                                {"target_id": target_id, "reason": msg},
+                            )
+                        yield {"type": "error", "message": msg}
+                        return
+            except Exception as exc:
+                self._pw_status = "error"
+                self._pw_error = str(exc)
+                self._record_event("bridge_error", str(exc), ok=False)
+                yield {"type": "error", "message": str(exc)}
+                return
+            finally:
+                if self._pw_status == "busy":
+                    self._pw_status = "ready"

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Mapping
+from typing import Any, AsyncIterator, Mapping
 from urllib.parse import urlparse
 import uuid
 
@@ -35,6 +35,14 @@ def get_browser_media_dir(base_dir: Path | None = None) -> Path:
     data_dir = os.environ.get("SMARTCORE_DATA_DIR", "").strip()
     root = base_dir or (Path(data_dir) if data_dir else PROJECT_ROOT)
     target = root / ".smartcore" / "media" / "browser"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def get_browser_profile_dir(base_dir: Path | None = None) -> Path:
+    data_dir = os.environ.get("SMARTCORE_DATA_DIR", "").strip()
+    root = base_dir or (Path(data_dir) if data_dir else PROJECT_ROOT)
+    target = root / ".smartcore" / "browser-profile"
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -77,8 +85,14 @@ def validate_browser_url(raw_url: str) -> str:
 class BrowserSessionManager:
     """Manage a single local Playwright browser session cleanly."""
 
-    def __init__(self, *, media_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        media_dir: Path | None = None,
+        profile_dir: Path | None = None,
+    ) -> None:
         self._media_dir = media_dir
+        self._profile_dir = profile_dir
         self._lock = asyncio.Lock()
         self._pw: Any = None
         self._browser: Any = None
@@ -87,9 +101,18 @@ class BrowserSessionManager:
         self._headless: bool = True
         self._engine_label: str = ""
         self._last_state: dict[str, Any] | None = None
+        self._persistent_lock = asyncio.Lock()
+        self._persistent_pw: Any = None
+        self._persistent_context: Any = None
+        self._persistent_page: Any = None
+        self._persistent_engine: str = ""
+        self._persistent_last_state: dict[str, Any] | None = None
 
     def _screenshot_dir(self) -> Path:
         return self._media_dir or get_browser_media_dir()
+
+    def _resolved_profile_dir(self) -> Path:
+        return self._profile_dir or get_browser_profile_dir()
 
     async def _ensure_page(self, *, headless: bool | None = None) -> Any:
         try:
@@ -107,7 +130,7 @@ class BrowserSessionManager:
             except Exception:
                 pass
 
-        await self.close()
+        await self.close(include_persistent=False)
         self._headless = desired_headless
         self._pw = await async_playwright().start()
 
@@ -126,7 +149,7 @@ class BrowserSessionManager:
                 launch_errors.append(f"{label}: {type(exc).__name__}: {exc}")
 
         if self._browser is None:
-            await self.close()
+            await self.close(include_persistent=False)
             raise RuntimeError(
                 "Could not launch Chromium, Microsoft Edge, or Google Chrome: "
                 + " | ".join(launch_errors)
@@ -253,7 +276,359 @@ class BrowserSessionManager:
             page = await self._ensure_page(headless=headless)
             return await self._capture_state(page)
 
-    async def close(self) -> dict[str, Any]:
+    async def close_persistent(self) -> dict[str, Any]:
+        for resource_name in ("_persistent_page", "_persistent_context"):
+            res = getattr(self, resource_name, None)
+            setattr(self, resource_name, None)
+            if res is not None:
+                try:
+                    await res.close()
+                except Exception:
+                    pass
+        if self._persistent_pw is not None:
+            pw = self._persistent_pw
+            self._persistent_pw = None
+            try:
+                await pw.stop()
+            except Exception:
+                pass
+        return self.persistent_status()
+
+    def persistent_status(self) -> dict[str, Any]:
+        active = False
+        url = ""
+        title = ""
+        if self._persistent_page is not None:
+            try:
+                if not self._persistent_page.is_closed():
+                    active = True
+                    url = self._persistent_page.url or ""
+            except Exception:
+                active = False
+        if self._persistent_last_state:
+            title = str(self._persistent_last_state.get("title") or "")
+            if not url:
+                url = str(self._persistent_last_state.get("url") or "")
+        return {
+            "active": active,
+            "engine": self._persistent_engine,
+            "url": url,
+            "title": title,
+            "screenshot_file": (
+                self._persistent_last_state.get("screenshot_file", "")
+                if self._persistent_last_state
+                else ""
+            ),
+            "screenshot_url": (
+                self._persistent_last_state.get("screenshot_url", "")
+                if self._persistent_last_state
+                else ""
+            ),
+            "profile_dir": str(self._resolved_profile_dir()),
+            "updated_at": (
+                self._persistent_last_state.get("updated_at", "")
+                if self._persistent_last_state
+                else ""
+            ),
+        }
+
+    async def open_persistent(self, url: str) -> dict[str, Any]:
+        """Launch or reuse a visible persistent browser window for logged-in web chats."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:
+            raise RuntimeError(
+                "Playwright is not installed. Run: python -m pip install playwright"
+            ) from exc
+
+        safe_url = validate_browser_url(url)
+        async with self._persistent_lock:
+            page = self._persistent_page
+            need_launch = page is None
+            if page is not None:
+                try:
+                    need_launch = page.is_closed()
+                except Exception:
+                    need_launch = True
+
+            if need_launch:
+                await self.close_persistent()
+                profile_dir = self._resolved_profile_dir()
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                self._persistent_pw = await async_playwright().start()
+
+                attempts = [
+                    ("msedge", {"channel": "msedge", "headless": False}),
+                    ("chrome", {"channel": "chrome", "headless": False}),
+                    ("playwright-chromium", {"headless": False}),
+                ]
+                errors: list[str] = []
+                for label, kwargs in attempts:
+                    try:
+                        self._persistent_context = await self._persistent_pw.chromium.launch_persistent_context(
+                            str(profile_dir),
+                            viewport={"width": 1280, "height": 860},
+                            **kwargs,
+                        )
+                        self._persistent_engine = label
+                        break
+                    except Exception as exc:
+                        errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
+                if self._persistent_context is None:
+                    await self.close_persistent()
+                    raise RuntimeError(
+                        "Could not launch persistent Edge/Chrome/Chromium window: "
+                        + " | ".join(errors)
+                    )
+
+                pages = list(getattr(self._persistent_context, "pages", []) or [])
+                self._persistent_page = (
+                    pages[0] if pages else await self._persistent_context.new_page()
+                )
+                self._persistent_page.set_default_timeout(15000)
+
+            page = self._persistent_page
+            await page.goto(safe_url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=3000)
+            except Exception:
+                pass
+            title = await page.title()
+            snap_name = f"bridge_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
+            snap_dir = self._screenshot_dir()
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                await page.screenshot(path=str(snap_dir / snap_name), full_page=False)
+                snap_url = f"/api/media/files/browser/{snap_name}"
+            except Exception:
+                snap_name = ""
+                snap_url = ""
+
+            self._persistent_last_state = {
+                "active": True,
+                "engine": self._persistent_engine,
+                "url": page.url,
+                "title": title,
+                "screenshot_file": snap_name,
+                "screenshot_url": snap_url,
+                "profile_dir": str(self._resolved_profile_dir()),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            return dict(self._persistent_last_state)
+
+    async def _inspect_persistent_chat(
+        self, page: Any, adapter: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        title = await page.title()
+        res_selectors = [str(s) for s in (adapter.get("response_selectors") or []) if str(s).strip()]
+        stop_selectors = [str(s) for s in (adapter.get("stop_selectors") or []) if str(s).strip()]
+        data = await page.evaluate(
+            """({ responseSelectors, stopSelectors }) => {
+                const bodyText = (document.body && document.body.innerText) ? document.body.innerText : "";
+                const hasPassword = Boolean(document.querySelector("input[type='password']"));
+                const challengeChecks = [
+                    "[class*='cf-turnstile']",
+                    "iframe[src*='challenges.cloudflare.com']",
+                    "iframe[src*='recaptcha']",
+                    "iframe[src*='hcaptcha']",
+                    "#challenge-running",
+                ];
+                const challengeMarkers = challengeChecks.filter(sel => {
+                    try { return Boolean(document.querySelector(sel)); } catch { return false; }
+                });
+
+                let responses = [];
+                for (const sel of responseSelectors) {
+                    try {
+                        const nodes = Array.from(document.querySelectorAll(sel));
+                        if (nodes.length > 0) {
+                            responses = nodes
+                                .map(el => (el.innerText || el.textContent || "").trim())
+                                .filter(Boolean);
+                            if (responses.length > 0) break;
+                        }
+                    } catch {}
+                }
+
+                let generating = false;
+                for (const sel of stopSelectors) {
+                    try {
+                        const el = document.querySelector(sel);
+                        if (el && el.offsetParent !== null) {
+                            generating = true;
+                            break;
+                        }
+                    } catch {}
+                }
+
+                return {
+                    url: window.location.href,
+                    body_text: bodyText.slice(0, 3000),
+                    has_password_input: hasPassword,
+                    challenge_markers: challengeMarkers,
+                    responses,
+                    generating
+                };
+            }""",
+            {"responseSelectors": res_selectors, "stopSelectors": stop_selectors},
+        )
+        return {"title": title, **data}
+
+    async def prompt_persistent_chat(
+        self,
+        *,
+        prompt: str,
+        adapter: Mapping[str, Any],
+        timeout_s: float = 120.0,
+        gate_detector: Any = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Send a prompt to the open persistent web-chat page and stream text increments."""
+        async with self._persistent_lock:
+            page = self._persistent_page
+            if page is None or page.is_closed():
+                yield {
+                    "type": "error",
+                    "code": "not_open",
+                    "message": "Persistent browser chat tab is not open.",
+                }
+                return
+
+            initial = await self._inspect_persistent_chat(page, adapter)
+            if gate_detector is not None:
+                blocked, reason = gate_detector(
+                    title=initial.get("title", ""),
+                    url=initial.get("url", ""),
+                    body_text=initial.get("body_text", ""),
+                    has_password_input=bool(initial.get("has_password_input")),
+                    challenge_markers=initial.get("challenge_markers") or (),
+                )
+                if blocked:
+                    yield {"type": "error", "code": "needs_human_action", "message": reason}
+                    return
+
+            baseline_responses = list(initial.get("responses") or [])
+            baseline_count = len(baseline_responses)
+            baseline_last = baseline_responses[-1] if baseline_responses else ""
+
+            input_selectors = [
+                str(s) for s in (adapter.get("input_selectors") or []) if str(s).strip()
+            ]
+            input_locator = None
+            for sel in input_selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.is_visible(timeout=800):
+                        input_locator = loc
+                        break
+                except Exception:
+                    continue
+
+            if input_locator is None:
+                yield {
+                    "type": "error",
+                    "code": "adapter_error",
+                    "message": "Could not find a visible chat input box on this page. Check site login or update the adapter selectors.",
+                }
+                return
+
+            try:
+                await input_locator.click(timeout=5000)
+                try:
+                    await input_locator.fill(prompt, timeout=5000)
+                except Exception:
+                    await input_locator.evaluate(
+                        """(el, val) => {
+                            if (el.isContentEditable) {
+                                el.focus();
+                                el.textContent = val;
+                            } else {
+                                el.value = val;
+                            }
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                        }""",
+                        prompt,
+                    )
+            except Exception as exc:
+                yield {
+                    "type": "error",
+                    "code": "adapter_error",
+                    "message": f"Failed to type prompt into page: {exc}",
+                }
+                return
+
+            sent = False
+            for sel in adapter.get("send_selectors") or []:
+                try:
+                    btn = page.locator(str(sel)).first
+                    if await btn.is_visible(timeout=500) and await btn.is_enabled(timeout=500):
+                        await btn.click(timeout=3000)
+                        sent = True
+                        break
+                except Exception:
+                    continue
+            if not sent and adapter.get("submit_on_enter", True):
+                await input_locator.press("Enter")
+                sent = True
+
+            if not sent:
+                yield {
+                    "type": "error",
+                    "code": "adapter_error",
+                    "message": "Could not trigger Send button on this page.",
+                }
+                return
+
+            emitted = ""
+            stable_ticks = 0
+            start_t = asyncio.get_running_loop().time()
+            while (asyncio.get_running_loop().time() - start_t) < timeout_s:
+                await asyncio.sleep(0.25)
+                snap = await self._inspect_persistent_chat(page, adapter)
+                if gate_detector is not None:
+                    blocked, reason = gate_detector(
+                        title=snap.get("title", ""),
+                        url=snap.get("url", ""),
+                        body_text=snap.get("body_text", ""),
+                        has_password_input=bool(snap.get("has_password_input")),
+                        challenge_markers=snap.get("challenge_markers") or (),
+                    )
+                    if blocked:
+                        yield {"type": "error", "code": "needs_human_action", "message": reason}
+                        return
+
+                responses = list(snap.get("responses") or [])
+                latest = ""
+                if len(responses) > baseline_count:
+                    latest = responses[-1]
+                elif responses and responses[-1] != baseline_last:
+                    latest = responses[-1]
+
+                if latest and latest != emitted:
+                    if latest.startswith(emitted):
+                        delta = latest[len(emitted) :]
+                    else:
+                        delta = latest
+                    emitted = latest
+                    stable_ticks = 0
+                    if delta:
+                        yield {"type": "delta", "content": delta}
+                elif emitted and not snap.get("generating"):
+                    stable_ticks += 1
+                    if stable_ticks >= 5:
+                        yield {"type": "done", "content": emitted}
+                        return
+
+            if emitted:
+                yield {"type": "done", "content": emitted}
+            else:
+                yield {
+                    "type": "error",
+                    "code": "timeout",
+                    "message": "Timed out waiting for assistant response in persistent browser tab.",
+                }
+
+    async def close(self, *, include_persistent: bool = False) -> dict[str, Any]:
         for resource_name in ("_page", "_context", "_browser"):
             res = getattr(self, resource_name, None)
             setattr(self, resource_name, None)
@@ -269,6 +644,8 @@ class BrowserSessionManager:
                 await pw.stop()
             except Exception:
                 pass
+        if include_persistent:
+            await self.close_persistent()
         return self.status()
 
 

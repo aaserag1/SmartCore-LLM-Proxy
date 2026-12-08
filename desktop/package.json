@@ -49,6 +49,10 @@
         "to": "app_dist"
       },
       {
+        "from": "../extension",
+        "to": "extension"
+      },
+      {
         "from": "resources/backend",
         "to": "backend"
       }

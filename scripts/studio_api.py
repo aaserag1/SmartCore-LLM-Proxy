@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any
 import urllib.request
+import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -27,8 +28,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 from browser_agent import (  # noqa: E402
     BrowserSessionManager,
     get_browser_media_dir,
+    get_browser_profile_dir,
     run_ai_browser_task,
 )
+from web_bridge import WebBridgeManager, get_bridge_config_path  # noqa: E402
 from chat_engine import ChatStore, stream_chat_completion  # noqa: E402
 from check_config import (  # noqa: E402
     collect_environment_references,
@@ -61,10 +64,13 @@ DEFAULT_SETTINGS_PATH = PROJECT_ROOT / ".smartcore" / "settings.json"
 DEFAULT_DIST_DIR = PROJECT_ROOT / "app" / "dist"
 
 try:
-    from fastapi import Request
+    from fastapi import Header, Request, WebSocket, WebSocketDisconnect
     from pydantic import BaseModel, Field
 except ImportError:  # pragma: no cover - fallback when fastapi/pydantic not installed
+    Header = Any  # type: ignore[misc,assignment]
     Request = Any  # type: ignore[misc,assignment]
+    WebSocket = Any  # type: ignore[misc,assignment]
+    WebSocketDisconnect = Exception  # type: ignore[misc,assignment]
 
     class BaseModel:  # type: ignore[no-redef]
         pass
@@ -160,6 +166,53 @@ class VideoGenerateBody(BaseModel):
     model: str = ""
     aspect_ratio: str = "16:9"
     duration_seconds: int = Field(default=8, ge=2, le=16)
+
+
+class BridgeSettingsBody(BaseModel):
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    rate_limit_ms: int | None = None
+    send_history: bool | None = None
+
+
+class BridgeAdapterBody(BaseModel):
+    id: str
+    name: str = ""
+    url: str = "https://example.com"
+    host_patterns: list[str] = Field(default_factory=list)
+    input_selectors: list[str] = Field(default_factory=list)
+    send_selectors: list[str] = Field(default_factory=list)
+    response_selectors: list[str] = Field(default_factory=list)
+    stop_selectors: list[str] = Field(default_factory=list)
+    submit_on_enter: bool = True
+
+
+class BridgePlaywrightOpenBody(BaseModel):
+    adapter_id: str = "deepseek"
+    url: str | None = None
+
+
+class BridgeTestBody(BaseModel):
+    target_model: str = "bridge/auto"
+    prompt: str
+
+
+class BridgeTabToggleBody(BaseModel):
+    enabled: bool = True
+
+
+class BridgeCompanionBody(BaseModel):
+    mode: str = "ask"
+    prompt: str = ""
+    page_title: str = ""
+    page_url: str = ""
+    selection: str = ""
+    page_text: str = ""
+    model: str = "smart-core"
+    preferred_provider: str | None = None
+    conversation_id: str | None = None
+    save_to_chat: bool = True
+    stream: bool = True
 
 
 def _effective_env(env_path: Path) -> dict[str, str]:
@@ -313,6 +366,8 @@ class GatewayProcessManager:
             child_env["PYTHONUNBUFFERED"] = "1"
             child_env.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
             child_env.setdefault("SMARTCORE_DATA_DIR", str(self.project_root))
+            studio_port = os.environ.get("SMARTCORE_STUDIO_PORT", "4010").strip() or "4010"
+            child_env.setdefault("SMARTCORE_STUDIO_URL", f"http://127.0.0.1:{studio_port}")
             existing_no_proxy = child_env.get("NO_PROXY", "")
             if "127.0.0.1" not in existing_no_proxy:
                 child_env["NO_PROXY"] = (
@@ -505,12 +560,13 @@ def create_app(
     stats_db_path: Path | None = None,
     media_db_path: Path | None = None,
     settings_path: Path | None = None,
+    bridge_config_path: Path | None = None,
     dist_dir: Path | None = None,
 ) -> Any:
     """Create the FastAPI application for SmartCore Studio."""
     from fastapi import FastAPI, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import FileResponse, StreamingResponse
+    from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
     from fastapi.staticfiles import StaticFiles
 
     cfg_path = config_path or (project_root / "config.yaml")
@@ -523,7 +579,15 @@ def create_app(
     chat_store = ChatStore(chat_db_path)
     media_store = MediaStore(media_db_path)
     stats_logger = SmartCoreMetricsLogger(db_path=stats_db_path)
-    browser_manager = BrowserSessionManager(media_dir=get_browser_media_dir(project_root))
+    browser_manager = BrowserSessionManager(
+        media_dir=get_browser_media_dir(project_root),
+        profile_dir=get_browser_profile_dir(project_root),
+    )
+    bridge_manager = WebBridgeManager(
+        browser_manager=browser_manager,
+        config_path=bridge_config_path or get_bridge_config_path(project_root),
+        project_root=project_root,
+    )
     background_tasks: set[asyncio.Task[Any]] = set()
     gateway = GatewayProcessManager(
         project_root=project_root, config_path=cfg_path, env_path=env_file
@@ -546,7 +610,7 @@ def create_app(
         yield
         for task in list(background_tasks):
             task.cancel()
-        await browser_manager.close()
+        await browser_manager.close(include_persistent=True)
         gateway.stop()
 
     atexit.register(gateway.stop)
@@ -554,41 +618,123 @@ def create_app(
     app = FastAPI(title="SmartCore Studio API", version="2.0.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|file://.*)$",
+        allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|file://.*|chrome-extension://[a-z0-9-]+|edge://.*)$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    def _current_studio_port() -> int:
+        try:
+            return int(os.environ.get("SMARTCORE_STUDIO_PORT", "4010") or 4010)
+        except ValueError:
+            return 4010
+
+    def _build_companion_messages(payload: BridgeCompanionBody) -> list[dict[str, str]]:
+        mode = (payload.mode or "ask").strip().lower()
+        context_lines: list[str] = []
+        if payload.page_title:
+            context_lines.append(f"Page Title: {payload.page_title}")
+        if payload.page_url:
+            context_lines.append(f"Page URL: {payload.page_url}")
+        if payload.selection:
+            context_lines.append(f"Selected Text:\n{payload.selection[:4000]}")
+        elif payload.page_text:
+            context_lines.append(f"Page Excerpt:\n{payload.page_text[:6000]}")
+
+        task_prompt = payload.prompt.strip()
+        if not task_prompt:
+            defaults = {
+                "summarize": "Summarize the key points of this page clearly in bullet points.",
+                "explain": "Explain the selected text or main topic simply and concisely.",
+                "key_points": "Extract actionable takeaways and main facts from this page.",
+            }
+            task_prompt = defaults.get(mode, "Help me understand this webpage.")
+
+        user_content = (
+            f"{task_prompt}\n\n---\n" + "\n".join(context_lines)
+            if context_lines
+            else task_prompt
+        )
+        return [
+            {
+                "role": "system",
+                "content": (
+                    "You are SmartCore Browser Companion. Answer in the same language as the user's request "
+                    "using ONLY the provided page content and context. Be concise and accurate."
+                ),
+            },
+            {"role": "user", "content": user_content},
+        ]
+
+    async def _route_chat_turn(
+        *,
+        requested_model: str,
+        messages: list[dict[str, str]],
+        env_map: dict[str, str],
+        gateway_base: str | None,
+        master_key: str,
+        preferred_provider: str | None = None,
+        preferred_key_index: int | None = None,
+        temperature: float = 0.7,
+    ):
+        is_bridge = requested_model.startswith("bridge/") or preferred_provider == "web_bridge"
+        if is_bridge:
+            bridge_model = requested_model if requested_model.startswith("bridge/") else "bridge/auto"
+            async for event in bridge_manager.stream_prompt(
+                requested_model=bridge_model,
+                messages=messages,
+            ):
+                yield event
+            return
+
+        async for event in stream_chat_completion(
+            config_path=cfg_path,
+            environ=env_map,
+            messages=messages,
+            requested_model=requested_model,
+            gateway_url=gateway_base,
+            master_key=master_key,
+            preferred_provider=preferred_provider,
+            preferred_key_index=preferred_key_index,
+            temperature=temperature,
+            stats_logger=stats_logger,
+        ):
+            yield event
+
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
         config = read_config(cfg_path)
         settings = _load_studio_settings(cfg_settings_path)
+        cfg_models = list(
+            dict.fromkeys(
+                str(d["model_name"])
+                for d in config.get("model_list", [])
+                if isinstance(d, dict) and d.get("model_name")
+            )
+        )
+        bridge_models = bridge_manager.get_available_bridge_models()
         return {
             "ok": True,
             "version": "2.0.0",
             "gateway": gateway.status(),
             "active_preset": _active_preset_name(config),
             "settings": settings,
-            "models": list(
-                dict.fromkeys(
-                    str(d["model_name"])
-                    for d in config.get("model_list", [])
-                    if isinstance(d, dict) and d.get("model_name")
-                )
-            ),
+            "models": list(dict.fromkeys([*cfg_models, *bridge_models])),
+            "bridge_models": bridge_models,
         }
 
     @app.get("/api/capabilities")
     def api_capabilities() -> dict[str, Any]:
         return {
-            "phase": 2,
+            "phase": 3,
             "modules": [
                 {"id": "gateway", "name": "LiteLLM OpenAI Gateway", "status": "ready"},
                 {"id": "multi_key", "name": "Multi-Key Pool & Auto Fallback", "status": "ready"},
                 {"id": "chat", "name": "Built-in Multi-Model Chat", "status": "ready"},
                 {"id": "integrations", "name": "IDE & Client Integrations", "status": "ready"},
                 {"id": "browser_agent", "name": "Browser Automation (Playwright)", "status": "ready"},
+                {"id": "web_bridge", "name": "Web Chat Bridge & Extension", "status": "ready"},
                 {"id": "image_studio", "name": "Image Generation (BYOK)", "status": "ready"},
                 {"id": "video_studio", "name": "Video Generation (BYOK)", "status": "ready"},
             ],
@@ -858,6 +1004,16 @@ def create_app(
                         '  -d \'{"model":"smart-core","messages":[{"role":"user","content":"Hello!"}]}\'\n'
                     ),
                 },
+                {
+                    "id": "web_bridge",
+                    "name": "IDE / OpenAI SDK -> Web Chat Bridge",
+                    "description": "Use your active Chrome/Edge or Playwright web chat tab from any OpenAI-compatible client.",
+                    "config": {
+                        "Base URL": f"http://127.0.0.1:{_current_studio_port()}/v1",
+                        "API Key": master_key,
+                        "Model": "bridge/auto",
+                    },
+                },
             ],
         }
 
@@ -999,17 +1155,15 @@ def create_app(
                     yield {"type": "error", "message": str(exc)}
                 return
 
-            async for event in stream_chat_completion(
-                config_path=cfg_path,
-                environ=env_map,
-                messages=history,
+            async for event in _route_chat_turn(
                 requested_model=body.model,
-                gateway_url=gateway_base,
+                messages=history,
+                env_map=env_map,
+                gateway_base=gateway_base,
                 master_key=master_key,
                 preferred_provider=body.preferred_provider,
                 preferred_key_index=body.preferred_key_index,
                 temperature=body.temperature,
-                stats_logger=stats_logger,
             ):
                 yield event
 
@@ -1191,6 +1345,272 @@ def create_app(
             raise HTTPException(status_code=404, detail="Media file not found.")
         return FileResponse(target)
 
+    # --- Phase 3: Web Chat Bridge, Chrome/Edge Extension & OpenAI Bridge Endpoints ---
+
+    def _require_bridge_companion_auth(
+        token_header: str | None,
+        origin_header: str | None,
+    ) -> None:
+        if token_header is not None:
+            if not bridge_manager.store.verify_token(token_header):
+                raise HTTPException(status_code=401, detail="Invalid bridge pairing token.")
+            return
+        if origin_header and not re.match(
+            r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|file://.*)$",
+            origin_header,
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Extension requests must include X-SmartCore-Bridge-Token.",
+            )
+
+    def _require_v1_auth(
+        authorization: str | None,
+        bridge_token: str | None,
+    ) -> dict[str, str]:
+        env_map = _effective_env(env_file)
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+        bearer = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            bearer = authorization[7:].strip()
+        if bearer and master_key and bearer == master_key:
+            return env_map
+        if bridge_token and bridge_manager.store.verify_token(bridge_token):
+            return env_map
+        raise HTTPException(status_code=401, detail="Invalid or missing credentials.")
+
+    @app.get("/api/bridge/status")
+    def api_bridge_status() -> dict[str, Any]:
+        return bridge_manager.status(studio_port=_current_studio_port())
+
+    @app.post("/api/bridge/token/rotate")
+    def api_bridge_rotate_token() -> dict[str, Any]:
+        token = bridge_manager.store.rotate_token()
+        return {"pairing_token": token}
+
+    @app.put("/api/bridge/settings")
+    def api_bridge_update_settings(body: BridgeSettingsBody) -> dict[str, Any]:
+        patch = body.model_dump(exclude_none=True)
+        try:
+            bridge_manager.store.update(patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return bridge_manager.status(studio_port=_current_studio_port())
+
+    @app.post("/api/bridge/adapters")
+    def api_bridge_save_adapter(body: BridgeAdapterBody) -> dict[str, Any]:
+        try:
+            adapters = bridge_manager.store.save_adapter(body.id, body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"adapters": list(adapters.values())}
+
+    @app.post("/api/bridge/playwright/open")
+    async def api_bridge_open_playwright(body: BridgePlaywrightOpenBody) -> dict[str, Any]:
+        try:
+            return await bridge_manager.open_persistent_session(
+                adapter_id=body.adapter_id,
+                url=body.url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/bridge/playwright/close")
+    async def api_bridge_close_playwright() -> dict[str, Any]:
+        return await bridge_manager.close_persistent_session()
+
+    @app.post("/api/bridge/tabs/{target_id}/toggle")
+    def api_bridge_toggle_tab(target_id: str, body: BridgeTabToggleBody) -> dict[str, Any]:
+        try:
+            return bridge_manager.toggle_tab(target_id, body.enabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/bridge/test")
+    async def api_bridge_test(body: BridgeTestBody) -> dict[str, Any]:
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
+        final_ev: dict[str, Any] | None = None
+        async for ev in bridge_manager.stream_prompt(
+            requested_model=body.target_model or "bridge/auto",
+            messages=[{"role": "user", "content": prompt}],
+        ):
+            if ev["type"] in ("done", "error"):
+                final_ev = ev
+        if final_ev is None or final_ev["type"] == "error":
+            detail = final_ev["message"] if final_ev else "Bridge test failed."
+            raise HTTPException(status_code=502, detail=detail)
+        return final_ev
+
+    @app.post("/api/bridge/companion")
+    async def api_bridge_companion(
+        body: BridgeCompanionBody,
+        x_smartcore_bridge_token: str | None = Header(default=None),
+        origin: str | None = Header(default=None),
+    ) -> Any:
+        _require_bridge_companion_auth(x_smartcore_bridge_token, origin)
+        messages = _build_companion_messages(body)
+        env_map = _effective_env(env_file)
+        gw = gateway.status()
+        gateway_base = (
+            f"http://{gw['host']}:{gw['port']}" if gw["status"] == "running" else None
+        )
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+
+        conv_id = body.conversation_id
+        if body.save_to_chat:
+            if not conv_id or chat_store.get_conversation(conv_id) is None:
+                title = (
+                    (body.page_title or body.prompt or "Browser Companion").strip()[:48]
+                )
+                conv_id = chat_store.create_conversation(
+                    title=title or "Browser Companion", model=body.model
+                )["id"]
+            user_prompt_text = body.prompt.strip() or f"[{body.mode}] {body.page_title or body.page_url}"
+            chat_store.add_message(
+                conv_id,
+                role="user",
+                content=user_prompt_text,
+                model_requested=body.model,
+            )
+
+        if not body.stream:
+            final_ev: dict[str, Any] | None = None
+            async for ev in _route_chat_turn(
+                requested_model=body.model,
+                messages=messages,
+                env_map=env_map,
+                gateway_base=gateway_base,
+                master_key=master_key,
+                preferred_provider=body.preferred_provider,
+            ):
+                if ev["type"] in ("done", "error"):
+                    final_ev = ev
+            if final_ev is None or final_ev["type"] == "error":
+                detail = final_ev["message"] if final_ev else "Companion request failed."
+                raise HTTPException(status_code=502, detail=detail)
+            if body.save_to_chat and conv_id:
+                chat_store.add_message(
+                    conv_id,
+                    role="assistant",
+                    content=final_ev["content"],
+                    model_requested=body.model,
+                    model_used=final_ev["model_used"],
+                    provider=final_ev["provider"],
+                    key_label=final_ev["key_label"],
+                    is_fallback=bool(final_ev["is_fallback"]),
+                    latency_ms=float(final_ev["latency_ms"]),
+                    total_tokens=int(final_ev["total_tokens"]),
+                )
+            return {**final_ev, "conversation_id": conv_id}
+
+        async def sse_companion():
+            async for ev in _route_chat_turn(
+                requested_model=body.model,
+                messages=messages,
+                env_map=env_map,
+                gateway_base=gateway_base,
+                master_key=master_key,
+                preferred_provider=body.preferred_provider,
+            ):
+                if ev["type"] == "done":
+                    if body.save_to_chat and conv_id:
+                        chat_store.add_message(
+                            conv_id,
+                            role="assistant",
+                            content=ev["content"],
+                            model_requested=body.model,
+                            model_used=ev["model_used"],
+                            provider=ev["provider"],
+                            key_label=ev["key_label"],
+                            is_fallback=bool(ev["is_fallback"]),
+                            latency_ms=float(ev["latency_ms"]),
+                            total_tokens=int(ev["total_tokens"]),
+                        )
+                    yield f"data: {json.dumps({**ev, 'conversation_id': conv_id})}\n\n"
+                else:
+                    yield f"data: {json.dumps(ev)}\n\n"
+
+        return StreamingResponse(sse_companion(), media_type="text/event-stream")
+
+    @app.websocket("/api/bridge/ws")
+    async def api_bridge_ws(websocket: WebSocket) -> None:
+        token = websocket.query_params.get("token") or websocket.headers.get(
+            "x-smartcore-bridge-token"
+        )
+        if not bridge_manager.store.verify_token(token):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        conn_id = uuid.uuid4().hex[:10]
+        await bridge_manager.register_connection(conn_id, websocket)
+        try:
+            while True:
+                data = await websocket.receive_json()
+                if isinstance(data, dict):
+                    bridge_manager.handle_ws_message(conn_id, data)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            await bridge_manager.unregister_connection(conn_id)
+
+    @app.get("/v1/models")
+    def studio_v1_models(
+        authorization: str | None = Header(default=None),
+        x_smartcore_bridge_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_v1_auth(authorization, x_smartcore_bridge_token)
+        config = read_config(cfg_path)
+        seen: list[str] = []
+        for dep in config.get("model_list", []):
+            if isinstance(dep, dict) and dep.get("model_name"):
+                name = str(dep["model_name"])
+                if name not in seen:
+                    seen.append(name)
+        for bm in bridge_manager.get_available_bridge_models():
+            if bm not in seen:
+                seen.append(bm)
+        return {
+            "object": "list",
+            "data": [{"id": m, "object": "model", "owned_by": "smartcore"} for m in seen],
+        }
+
+    @app.post("/v1/chat/completions")
+    async def studio_v1_chat_completions(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_smartcore_bridge_token: str | None = Header(default=None),
+    ) -> Any:
+        env_map = _require_v1_auth(authorization, x_smartcore_bridge_token)
+        body = await request.json()
+        model = str(body.get("model") or "smart-core")
+        messages = body.get("messages") or []
+        temperature = float(body.get("temperature", 0.7))
+        stream = bool(body.get("stream", False))
+        gw = gateway.status()
+        gateway_base = (
+            f"http://{gw['host']}:{gw['port']}" if gw["status"] == "running" else None
+        )
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+        event_stream = _route_chat_turn(
+            requested_model=model,
+            messages=messages,
+            env_map=env_map,
+            gateway_base=gateway_base,
+            master_key=master_key,
+            temperature=temperature,
+        )
+        return await _openai_completions_response(
+            event_stream=event_stream,
+            requested_model=model,
+            stream=stream,
+        )
+
     if ui_dist_dir.is_dir():
         assets_dir = ui_dist_dir / "assets"
         if assets_dir.is_dir():
@@ -1203,6 +1623,70 @@ def create_app(
     return app
 
 
+async def _openai_completions_response(
+    *,
+    event_stream: Any,
+    requested_model: str,
+    stream: bool,
+) -> Any:
+    """Format an internal SmartCore completion stream into OpenAI SSE or JSON."""
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    if stream:
+        async def sse_proxy():
+            async for event in event_stream:
+                if event["type"] == "delta":
+                    chunk = {
+                        "id": "chatcmpl-smartcore",
+                        "object": "chat.completion.chunk",
+                        "model": requested_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": event["content"]},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(chunk)}\n\n"
+                elif event["type"] == "done":
+                    end_chunk = {
+                        "id": "chatcmpl-smartcore",
+                        "object": "chat.completion.chunk",
+                        "model": event["model_used"],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                    yield f"data: {json.dumps(end_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+                elif event["type"] == "error":
+                    yield f"data: {json.dumps({'error': {'message': event['message']}})}\n\n"
+
+        return StreamingResponse(sse_proxy(), media_type="text/event-stream")
+
+    final_event: dict[str, Any] | None = None
+    async for event in event_stream:
+        if event["type"] in ("done", "error"):
+            final_event = event
+
+    if final_event is None or final_event["type"] == "error":
+        msg = final_event["message"] if final_event else "Upstream providers failed."
+        return JSONResponse(status_code=502, content={"error": {"message": msg}})
+
+    return {
+        "id": "chatcmpl-smartcore",
+        "object": "chat.completion",
+        "model": final_event["model_used"],
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": final_event["content"]},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"total_tokens": final_event["total_tokens"]},
+    }
+
+
 def create_gateway_app(
     *,
     project_root: Path = PROJECT_ROOT,
@@ -1211,7 +1695,7 @@ def create_gateway_app(
     stats_db_path: Path | None = None,
 ) -> Any:
     """Create a lightweight built-in OpenAI-compatible gateway app when LiteLLM CLI is absent."""
-    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi import FastAPI, HTTPException
     from fastapi.responses import JSONResponse, StreamingResponse
 
     cfg_path = config_path or (project_root / "config.yaml")
@@ -1244,6 +1728,23 @@ def create_gateway_app(
                 name = str(dep["model_name"])
                 if name not in seen:
                     seen.append(name)
+        studio_url = os.environ.get("SMARTCORE_STUDIO_URL", "").strip().rstrip("/")
+        if studio_url:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                req = urllib.request.Request(
+                    f"{studio_url}/v1/models",
+                    headers={"Authorization": authorization or ""},
+                )
+                with opener.open(req, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        for item in data.get("data", []):
+                            mid = str(item.get("id") or "")
+                            if mid.startswith("bridge/") and mid not in seen:
+                                seen.append(mid)
+            except Exception:
+                pass
         return {
             "object": "list",
             "data": [{"id": m, "object": "model", "owned_by": "smartcore"} for m in seen],
@@ -1261,69 +1762,55 @@ def create_gateway_app(
         temperature = float(body.get("temperature", 0.7))
         stream = bool(body.get("stream", False))
 
-        if stream:
-            async def sse_proxy():
-                async for event in stream_chat_completion(
-                    config_path=cfg_path,
-                    environ=env_map,
-                    messages=messages,
-                    requested_model=model,
-                    temperature=temperature,
-                    stats_logger=stats_logger,
-                ):
-                    if event["type"] == "delta":
-                        chunk = {
-                            "id": "chatcmpl-smartcore",
-                            "object": "chat.completion.chunk",
-                            "model": model,
-                            "choices": [
-                                {"index": 0, "delta": {"content": event["content"]}, "finish_reason": None}
-                            ],
-                        }
-                        yield f"data: {json.dumps(chunk)}\n\n"
-                    elif event["type"] == "done":
-                        end_chunk = {
-                            "id": "chatcmpl-smartcore",
-                            "object": "chat.completion.chunk",
-                            "model": event["model_used"],
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        }
-                        yield f"data: {json.dumps(end_chunk)}\n\n"
-                        yield "data: [DONE]\n\n"
-                    elif event["type"] == "error":
-                        yield f"data: {json.dumps({'error': {'message': event['message']}})}\n\n"
+        studio_url = os.environ.get("SMARTCORE_STUDIO_URL", "").strip().rstrip("/")
+        if model.startswith("bridge/") and studio_url:
+            import httpx
 
-            return StreamingResponse(sse_proxy(), media_type="text/event-stream")
+            headers = {
+                "Authorization": authorization or "",
+                "Content-Type": "application/json",
+            }
+            if stream:
+                async def relay_sse():
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(120.0, connect=5.0),
+                        trust_env=False,
+                    ) as client:
+                        async with client.stream(
+                            "POST",
+                            f"{studio_url}/v1/chat/completions",
+                            headers=headers,
+                            json=body,
+                        ) as resp:
+                            async for chunk in resp.aiter_bytes():
+                                yield chunk
 
-        final_event: dict[str, Any] | None = None
-        async for event in stream_chat_completion(
+                return StreamingResponse(relay_sse(), media_type="text/event-stream")
+
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0, connect=5.0),
+                trust_env=False,
+            ) as client:
+                resp = await client.post(
+                    f"{studio_url}/v1/chat/completions",
+                    headers=headers,
+                    json=body,
+                )
+                return JSONResponse(status_code=resp.status_code, content=resp.json())
+
+        event_stream = stream_chat_completion(
             config_path=cfg_path,
             environ=env_map,
             messages=messages,
             requested_model=model,
             temperature=temperature,
             stats_logger=stats_logger,
-        ):
-            if event["type"] in ("done", "error"):
-                final_event = event
-
-        if final_event is None or final_event["type"] == "error":
-            msg = final_event["message"] if final_event else "Upstream providers failed."
-            return JSONResponse(status_code=502, content={"error": {"message": msg}})
-
-        return {
-            "id": "chatcmpl-smartcore",
-            "object": "chat.completion",
-            "model": final_event["model_used"],
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": final_event["content"]},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"total_tokens": final_event["total_tokens"]},
-        }
+        )
+        return await _openai_completions_response(
+            event_stream=event_stream,
+            requested_model=model,
+            stream=stream,
+        )
 
     return gw_app
 
@@ -1361,6 +1848,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
     os.environ["SMARTCORE_DATA_DIR"] = str(args.data_dir)
+    if args.mode == "studio":
+        os.environ["SMARTCORE_STUDIO_PORT"] = str(args.port)
     load_env_file(args.env_file)
     state_dir = args.data_dir / ".smartcore"
     if args.mode == "gateway":

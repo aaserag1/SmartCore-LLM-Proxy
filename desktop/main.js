@@ -44,6 +44,7 @@ function resolvePaths() {
         process.platform === "win32"
           ? path.join(repoRoot, ".venv", "Scripts", "python.exe")
           : path.join(repoRoot, ".venv", "bin", "python"),
+      extensionDir: path.join(repoRoot, "extension"),
       bundledExe: null,
     };
   }
@@ -76,6 +77,7 @@ function resolvePaths() {
     templateConfig,
     templateEnv,
     venvPython: null,
+    extensionDir: path.join(resDir, "extension"),
     bundledExe,
   };
 }
@@ -164,6 +166,8 @@ async function startBackend() {
     ...process.env,
     PYTHONUNBUFFERED: "1",
     SMARTCORE_DIST_DIR: paths.distDir,
+    SMARTCORE_EXTENSION_DIR: paths.extensionDir,
+    SMARTCORE_STUDIO_PORT: String(port),
     NO_PROXY: `127.0.0.1,localhost,${process.env.NO_PROXY || ""}`.replace(/,$/, ""),
   };
 

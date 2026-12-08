@@ -37,11 +37,15 @@ try {
         --hidden-import presets `
         --hidden-import stats `
         --hidden-import start_proxy `
+        --hidden-import web_bridge `
+        --hidden-import websockets `
         --hidden-import playwright `
         --hidden-import playwright.async_api `
         --hidden-import uvicorn.logging `
         --hidden-import uvicorn.loops.auto `
         --hidden-import uvicorn.protocols.http.auto `
+        --hidden-import uvicorn.protocols.websockets.auto `
+        --hidden-import uvicorn.protocols.websockets.websockets_impl `
         --hidden-import uvicorn.lifespan.on `
         --exclude-module litellm `
         --exclude-module polars `
@@ -57,7 +61,13 @@ try {
 
     Write-Host "=== 3. Packaging Windows NSIS Installer & Portable .exe ==="
     $releaseDir = Join-Path $desktopDir "release"
-    if (Test-Path $releaseDir) { Remove-Item -Recurse -Force $releaseDir -ErrorAction SilentlyContinue }
+    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($releaseDir, [System.StringComparison]::OrdinalIgnoreCase)
+    } | Stop-Process -Force -ErrorAction SilentlyContinue
+    if (Test-Path $releaseDir) {
+        Start-Sleep -Milliseconds 300
+        Remove-Item -Recurse -Force $releaseDir
+    }
     Push-Location $desktopDir
     $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
     npm run dist:win

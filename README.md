@@ -142,7 +142,7 @@ npm start
 .\desktop\build-win.ps1
 ```
 
-Phase 1 and Phase 2 ship together: Dashboard, Key Vault, Multi-Model Chat (`/web` & `/image` commands), Integrations, Playwright Browser Agent (headless or visible browser + AI Web Tasks), Image Studio (BYOK: Gemini / OpenAI / fal.ai), and Video Studio (BYOK: Google Veo / fal.ai).
+Phase 1, Phase 2, and Phase 3 ship together: Dashboard, Key Vault, Multi-Model Chat (`/web` & `/image` commands), Integrations, Playwright Browser Agent (headless or visible browser + AI Web Tasks), Web Chat Bridge & Chrome/Edge Side Panel Extension (`extension/`, pairing logged-in web AI tabs via WebSocket or Persistent Playwright + outbound HMAC webhooks), Image Studio (BYOK: Gemini / OpenAI / fal.ai), and Video Studio (BYOK: Google Veo / fal.ai).
 
 ### 4. Routing presets & multi-key pooling
 

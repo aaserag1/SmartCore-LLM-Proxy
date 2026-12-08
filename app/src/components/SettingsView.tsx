@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Blocks, Check, Globe, Image, Settings, Video } from "lucide-react";
+import { Blocks, Check, Globe, Image, Radio, Settings, Video } from "lucide-react";
 import { api } from "../api";
 import type { CapabilityModule, Language, StudioSettings } from "../types";
 
@@ -28,6 +28,7 @@ export function SettingsView({
 
   const moduleIcon = (id: string) => {
     if (id === "browser_agent") return <Globe className="h-4 w-4 text-cyan-300" />;
+    if (id === "web_bridge") return <Radio className="h-4 w-4 text-emerald-300" />;
     if (id === "image_studio") return <Image className="h-4 w-4 text-amber-300" />;
     if (id === "video_studio") return <Video className="h-4 w-4 text-purple-300" />;
     return <Blocks className="h-4 w-4 text-emerald-400" />;

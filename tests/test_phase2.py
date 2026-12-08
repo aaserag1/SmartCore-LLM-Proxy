@@ -238,7 +238,7 @@ class MediaStudioTests(unittest.TestCase):
             )
             with TestClient(app) as client:
                 caps = client.get("/api/capabilities").json()
-                self.assertEqual(caps["phase"], 2)
+                self.assertGreaterEqual(caps["phase"], 2)
                 self.assertTrue(all(m["status"] == "ready" for m in caps["modules"]))
 
                 ok_file = client.get("/api/media/files/images/sample.png")

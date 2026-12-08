@@ -4,6 +4,7 @@ export type TabId =
   | "dashboard"
   | "chat"
   | "browser"
+  | "bridge"
   | "images"
   | "videos"
   | "keys"
@@ -36,6 +37,7 @@ export interface HealthResponse {
   active_preset: string;
   settings: StudioSettings;
   models: string[];
+  bridge_models?: string[];
 }
 
 export interface KeySlot {
@@ -207,4 +209,66 @@ export interface MediaAsset {
   error: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface BridgeAdapter {
+  id: string;
+  name: string;
+  url: string;
+  host_patterns: string[];
+  input_selectors: string[];
+  send_selectors: string[];
+  response_selectors: string[];
+  stop_selectors: string[];
+  submit_on_enter: boolean;
+  builtin?: boolean;
+}
+
+export interface BridgeTarget {
+  id: string;
+  model_id: string;
+  source: "extension" | "playwright";
+  tab_id: string;
+  conn_id: string;
+  title: string;
+  url: string;
+  adapter_id: string;
+  enabled: boolean;
+  status: string;
+  last_error: string;
+  updated_at: string;
+}
+
+export interface BridgeEvent {
+  id: string;
+  type: string;
+  summary: string;
+  ok: boolean;
+  timestamp: string;
+}
+
+export interface BridgeStatusResponse {
+  pairing_token: string;
+  ws_url: string;
+  extension_dir: string;
+  webhook_url: string;
+  webhook_secret_configured: boolean;
+  rate_limit_ms: number;
+  send_history: boolean;
+  connected_extensions: number;
+  targets: BridgeTarget[];
+  bridge_models: string[];
+  playwright: {
+    active: boolean;
+    engine: string;
+    url: string;
+    title: string;
+    profile_dir: string;
+    adapter_id: string;
+    bridge_status: string;
+    last_error: string;
+    screenshot_url?: string;
+  };
+  adapters: BridgeAdapter[];
+  recent_events: BridgeEvent[];
 }
