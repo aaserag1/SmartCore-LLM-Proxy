@@ -9,14 +9,32 @@ model_list:
       model: deepseek/deepseek-chat
       api_key: os.environ/DEEPSEEK_API_KEY
 
+  - model_name: smart-reasoning
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+
+  - model_name: deepseek-reasoner
+    litellm_params:
+      model: deepseek/deepseek-reasoner
+      api_key: os.environ/DEEPSEEK_API_KEY
+
 router_settings:
   routing_strategy: simple-shuffle
   num_retries: 2
+  timeout: 120
   allowed_fails: 2
   cooldown_time: 60
   fallbacks:
     - smart-core:
         - deepseek-chat
+    - smart-reasoning:
+        - deepseek-reasoner
+  context_window_fallbacks:
+    - smart-core:
+        - deepseek-chat
+    - smart-reasoning:
+        - deepseek-reasoner
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
