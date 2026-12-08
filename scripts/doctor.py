@@ -70,6 +70,12 @@ def _provider_probe_request(provider: str, api_key: str) -> urllib.request.Reque
             headers={"Authorization": f"Bearer {api_key}"},
             method="GET",
         )
+    if provider == "openai":
+        return urllib.request.Request(
+            "https://api.openai.com/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            method="GET",
+        )
     return None
 
 

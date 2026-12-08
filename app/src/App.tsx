@@ -1,17 +1,22 @@
 import { useEffect, useState } from "react";
 import {
   Cpu,
+  Globe,
+  Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
   MessageSquare,
   Plug,
   Settings,
+  Video,
 } from "lucide-react";
 import { api } from "./api";
+import { BrowserView } from "./components/BrowserView";
 import { ChatView } from "./components/ChatView";
 import { DashboardView } from "./components/DashboardView";
 import { IntegrationsView } from "./components/IntegrationsView";
 import { KeyVaultView } from "./components/KeyVaultView";
+import { MediaStudioView } from "./components/MediaStudioView";
 import { SettingsView } from "./components/SettingsView";
 import { STRINGS } from "./i18n";
 import type {
@@ -107,6 +112,9 @@ export function App() {
   const navItems: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard }> = [
     { id: "dashboard", label: t.navDashboard, icon: LayoutDashboard },
     { id: "chat", label: t.navChat, icon: MessageSquare },
+    { id: "browser", label: t.navBrowser, icon: Globe },
+    { id: "images", label: t.navImages, icon: ImageIcon },
+    { id: "videos", label: t.navVideos, icon: Video },
     { id: "keys", label: t.navKeys, icon: KeyRound },
     { id: "integrations", label: t.navIntegrations, icon: Plug },
     { id: "settings", label: t.navSettings, icon: Settings },
@@ -197,6 +205,18 @@ export function App() {
             keyInventory={keys}
             onStatsRefresh={() => void api.getStats().then(setStats)}
           />
+        )}
+
+        {tab === "browser" && (
+          <BrowserView t={t} models={health?.models ?? []} />
+        )}
+
+        {tab === "images" && (
+          <MediaStudioView mode="image" t={t} />
+        )}
+
+        {tab === "videos" && (
+          <MediaStudioView mode="video" t={t} />
         )}
 
         {tab === "keys" && (

@@ -27,13 +27,18 @@ try {
         --workpath (Join-Path $repoRoot "build\pyinstaller") `
         --specpath (Join-Path $repoRoot "build") `
         --paths (Join-Path $repoRoot "scripts") `
+        --collect-data playwright `
+        --hidden-import browser_agent `
         --hidden-import chat_engine `
         --hidden-import check_config `
         --hidden-import doctor `
+        --hidden-import media_studio `
         --hidden-import metrics_callback `
         --hidden-import presets `
         --hidden-import stats `
         --hidden-import start_proxy `
+        --hidden-import playwright `
+        --hidden-import playwright.async_api `
         --hidden-import uvicorn.logging `
         --hidden-import uvicorn.loops.auto `
         --hidden-import uvicorn.protocols.http.auto `
@@ -51,6 +56,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
     Write-Host "=== 3. Packaging Windows NSIS Installer & Portable .exe ==="
+    $releaseDir = Join-Path $desktopDir "release"
+    if (Test-Path $releaseDir) { Remove-Item -Recurse -Force $releaseDir -ErrorAction SilentlyContinue }
     Push-Location $desktopDir
     $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
     npm run dist:win

@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import atexit
 from collections import deque
 from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -22,6 +24,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from browser_agent import (  # noqa: E402
+    BrowserSessionManager,
+    get_browser_media_dir,
+    run_ai_browser_task,
+)
 from chat_engine import ChatStore, stream_chat_completion  # noqa: E402
 from check_config import (  # noqa: E402
     collect_environment_references,
@@ -38,6 +45,12 @@ from check_config import (  # noqa: E402
     update_env_variables,
 )
 from doctor import probe_provider_key, run_diagnostics  # noqa: E402
+from media_studio import (  # noqa: E402
+    MediaStore,
+    generate_image,
+    get_media_root,
+    start_video_job,
+)
 from metrics_callback import SmartCoreMetricsLogger  # noqa: E402
 from presets import PRESETS, get_preset_names, write_preset_config  # noqa: E402
 from stats import reset_stats, summarize_stats  # noqa: E402
@@ -108,6 +121,45 @@ class ChatMessageBody(BaseModel):
     preferred_key_index: int | None = None
     temperature: float = 0.7
     stream: bool = True
+    use_browser: bool = False
+
+
+class BrowserNavigateBody(BaseModel):
+    url: str
+    headless: bool | None = None
+
+
+class BrowserClickBody(BaseModel):
+    selector: str
+
+
+class BrowserFillBody(BaseModel):
+    selector: str
+    value: str
+    submit: bool = False
+
+
+class BrowserTaskBody(BaseModel):
+    task: str
+    start_url: str | None = None
+    model: str = "smart-core"
+    headless: bool = True
+    max_steps: int = Field(default=5, ge=1, le=10)
+
+
+class ImageGenerateBody(BaseModel):
+    prompt: str
+    provider: str = "auto"
+    model: str = ""
+    aspect_ratio: str = "1:1"
+
+
+class VideoGenerateBody(BaseModel):
+    prompt: str
+    provider: str = "auto"
+    model: str = ""
+    aspect_ratio: str = "16:9"
+    duration_seconds: int = Field(default=8, ge=2, le=16)
 
 
 def _effective_env(env_path: Path) -> dict[str, str]:
@@ -360,10 +412,12 @@ def _build_key_inventory(config_path: Path, env_path: Path) -> dict[str, Any]:
     config = read_config(config_path)
 
     known_providers = [
-        ("gemini", "GEMINI_API_KEY", "Google Gemini (AI Studio)"),
-        ("deepseek", "DEEPSEEK_API_KEY", "DeepSeek"),
-        ("groq", "GROQ_API_KEY", "Groq"),
+        ("gemini", "GEMINI_API_KEY", "Google Gemini (Chat, Images, Veo)"),
+        ("deepseek", "DEEPSEEK_API_KEY", "DeepSeek (Chat & Reasoning)"),
+        ("groq", "GROQ_API_KEY", "Groq (Fast Inference)"),
         ("openrouter", "OPENROUTER_API_KEY", "OpenRouter"),
+        ("openai", "OPENAI_API_KEY", "OpenAI (Chat & Images)"),
+        ("fal", "FAL_KEY", "fal.ai (Images & Video)"),
     ]
     providers: list[dict[str, Any]] = []
     seen_vars: set[str] = set()
@@ -449,6 +503,7 @@ def create_app(
     env_path: Path | None = None,
     chat_db_path: Path | None = None,
     stats_db_path: Path | None = None,
+    media_db_path: Path | None = None,
     settings_path: Path | None = None,
     dist_dir: Path | None = None,
 ) -> Any:
@@ -463,9 +518,13 @@ def create_app(
     example_file = project_root / ".env.example"
     cfg_settings_path = settings_path or (project_root / ".smartcore" / "settings.json")
     ui_dist_dir = dist_dir or (project_root / "app" / "dist")
+    media_root = get_media_root(project_root)
 
     chat_store = ChatStore(chat_db_path)
+    media_store = MediaStore(media_db_path)
     stats_logger = SmartCoreMetricsLogger(db_path=stats_db_path)
+    browser_manager = BrowserSessionManager(media_dir=get_browser_media_dir(project_root))
+    background_tasks: set[asyncio.Task[Any]] = set()
     gateway = GatewayProcessManager(
         project_root=project_root, config_path=cfg_path, env_path=env_file
     )
@@ -485,6 +544,9 @@ def create_app(
             except Exception:
                 pass
         yield
+        for task in list(background_tasks):
+            task.cancel()
+        await browser_manager.close()
         gateway.stop()
 
     atexit.register(gateway.stop)
@@ -520,15 +582,15 @@ def create_app(
     @app.get("/api/capabilities")
     def api_capabilities() -> dict[str, Any]:
         return {
-            "phase": 1,
+            "phase": 2,
             "modules": [
                 {"id": "gateway", "name": "LiteLLM OpenAI Gateway", "status": "ready"},
                 {"id": "multi_key", "name": "Multi-Key Pool & Auto Fallback", "status": "ready"},
                 {"id": "chat", "name": "Built-in Multi-Model Chat", "status": "ready"},
                 {"id": "integrations", "name": "IDE & Client Integrations", "status": "ready"},
-                {"id": "browser_agent", "name": "Browser Automation (Playwright)", "status": "planned_phase_2"},
-                {"id": "image_studio", "name": "Image Generation (BYOK)", "status": "planned_phase_2"},
-                {"id": "video_studio", "name": "Video Generation (BYOK)", "status": "planned_phase_2"},
+                {"id": "browser_agent", "name": "Browser Automation (Playwright)", "status": "ready"},
+                {"id": "image_studio", "name": "Image Generation (BYOK)", "status": "ready"},
+                {"id": "video_studio", "name": "Video Generation (BYOK)", "status": "ready"},
             ],
         }
 
@@ -859,8 +921,84 @@ def create_app(
         )
         master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
 
-        if not body.stream:
-            final_event: dict[str, Any] | None = None
+        async def _run_chat_turn():
+            if text.startswith("/image "):
+                prompt_text = text[7:].strip()
+                try:
+                    asset = await generate_image(
+                        store=media_store,
+                        media_root=media_root,
+                        environ=env_map,
+                        prompt=prompt_text,
+                        provider=body.preferred_provider or "auto",
+                    )
+                    reply_text = (
+                        f"![Generated Image]({asset['file_url']})\n\n"
+                        f"Generated with `{asset['provider']}/{asset['model']}` ({asset['key_label']})."
+                    )
+                    yield {
+                        "type": "meta",
+                        "model_used": asset["model"],
+                        "provider": asset["provider"],
+                        "key_label": asset["key_label"],
+                        "is_fallback": False,
+                    }
+                    yield {"type": "delta", "content": reply_text}
+                    yield {
+                        "type": "done",
+                        "content": reply_text,
+                        "model_used": asset["model"],
+                        "provider": asset["provider"],
+                        "key_label": asset["key_label"],
+                        "is_fallback": False,
+                        "latency_ms": 0.0,
+                        "total_tokens": 0,
+                    }
+                except Exception as exc:
+                    yield {"type": "error", "message": str(exc)}
+                return
+
+            if text.startswith("/web ") or body.use_browser:
+                query_text = text[5:].strip() if text.startswith("/web ") else text
+                url_match = re.search(r"https?://\S+", query_text)
+                start_url = url_match.group(0) if url_match else None
+                try:
+                    res = await run_ai_browser_task(
+                        browser=browser_manager,
+                        config_path=cfg_path,
+                        environ=env_map,
+                        task=query_text,
+                        model=body.model,
+                        start_url=start_url,
+                        headless=True,
+                        gateway_url=gateway_base,
+                        master_key=master_key,
+                    )
+                    last_snap = res["state"].get("screenshot_url", "")
+                    snap_md = f"\n\n![Browser Screenshot]({last_snap})" if last_snap else ""
+                    reply_text = f"{res['answer']}{snap_md}"
+                    yield {
+                        "type": "meta",
+                        "model_used": body.model,
+                        "provider": "playwright",
+                        "key_label": res["state"].get("engine", "browser"),
+                        "is_fallback": False,
+                    }
+                    yield {"type": "delta", "content": reply_text}
+                    yield {
+                        "type": "done",
+                        "content": reply_text,
+                        "model_used": body.model,
+                        "provider": "playwright",
+                        "key_label": res["state"].get("engine", "browser"),
+                        "is_fallback": False,
+                        "latency_ms": 0.0,
+                        "total_tokens": 0,
+                    }
+                except Exception as exc:
+                    yield {"type": "error", "message": str(exc)}
+                return
+
             async for event in stream_chat_completion(
                 config_path=cfg_path,
                 environ=env_map,
@@ -873,6 +1011,11 @@ def create_app(
                 temperature=body.temperature,
                 stats_logger=stats_logger,
             ):
+                yield event
+
+        if not body.stream:
+            final_event: dict[str, Any] | None = None
+            async for event in _run_chat_turn():
                 if event["type"] in ("done", "error"):
                     final_event = event
             if final_event is None or final_event["type"] == "error":
@@ -898,18 +1041,7 @@ def create_app(
 
         async def sse_events():
             yield f"data: {json.dumps({'type': 'user_message', 'message': user_msg})}\n\n"
-            async for event in stream_chat_completion(
-                config_path=cfg_path,
-                environ=env_map,
-                messages=history,
-                requested_model=body.model,
-                gateway_url=gateway_base,
-                master_key=master_key,
-                preferred_provider=body.preferred_provider,
-                preferred_key_index=body.preferred_key_index,
-                temperature=body.temperature,
-                stats_logger=stats_logger,
-            ):
+            async for event in _run_chat_turn():
                 if event["type"] == "done":
                     saved = chat_store.add_message(
                         conv_id,
@@ -928,6 +1060,136 @@ def create_app(
                     yield f"data: {json.dumps(event)}\n\n"
 
         return StreamingResponse(sse_events(), media_type="text/event-stream")
+
+    @app.get("/api/browser/status")
+    def api_browser_status() -> dict[str, Any]:
+        return browser_manager.status()
+
+    @app.post("/api/browser/navigate")
+    async def api_browser_navigate(body: BrowserNavigateBody) -> dict[str, Any]:
+        try:
+            return await browser_manager.navigate(body.url, headless=body.headless)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/browser/click")
+    async def api_browser_click(body: BrowserClickBody) -> dict[str, Any]:
+        try:
+            return await browser_manager.click(body.selector)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/browser/fill")
+    async def api_browser_fill(body: BrowserFillBody) -> dict[str, Any]:
+        try:
+            return await browser_manager.fill(body.selector, body.value, submit=body.submit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/browser/screenshot")
+    async def api_browser_screenshot() -> dict[str, Any]:
+        try:
+            return await browser_manager.screenshot()
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/browser/close")
+    async def api_browser_close() -> dict[str, Any]:
+        return await browser_manager.close()
+
+    @app.post("/api/browser/task")
+    async def api_browser_task(body: BrowserTaskBody) -> dict[str, Any]:
+        env_map = _effective_env(env_file)
+        gw = gateway.status()
+        gateway_base = f"http://{gw['host']}:{gw['port']}" if gw["status"] == "running" else None
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+        try:
+            return await run_ai_browser_task(
+                browser=browser_manager,
+                config_path=cfg_path,
+                environ=env_map,
+                task=body.task,
+                model=body.model,
+                start_url=body.start_url,
+                headless=body.headless,
+                max_steps=body.max_steps,
+                gateway_url=gateway_base,
+                master_key=master_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/media/images")
+    def api_list_images() -> dict[str, Any]:
+        return {"items": media_store.list_assets(kind="image")}
+
+    @app.post("/api/media/images")
+    async def api_generate_image(body: ImageGenerateBody) -> dict[str, Any]:
+        env_map = _effective_env(env_file)
+        try:
+            return await generate_image(
+                store=media_store,
+                media_root=media_root,
+                environ=env_map,
+                prompt=body.prompt,
+                provider=body.provider,
+                model=body.model,
+                aspect_ratio=body.aspect_ratio,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/media/videos")
+    def api_list_videos() -> dict[str, Any]:
+        return {"items": media_store.list_assets(kind="video")}
+
+    @app.post("/api/media/videos")
+    async def api_generate_video(body: VideoGenerateBody) -> dict[str, Any]:
+        env_map = _effective_env(env_file)
+        try:
+            return await start_video_job(
+                store=media_store,
+                media_root=media_root,
+                environ=env_map,
+                prompt=body.prompt,
+                provider=body.provider,
+                model=body.model,
+                aspect_ratio=body.aspect_ratio,
+                duration_seconds=body.duration_seconds,
+                background_tasks=background_tasks,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/media/jobs/{asset_id}")
+    def api_get_media_job(asset_id: str) -> dict[str, Any]:
+        item = media_store.get_asset(asset_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Media asset not found.")
+        return item
+
+    @app.get("/api/media/files/{folder}/{filename}")
+    def api_serve_media_file(folder: str, filename: str) -> FileResponse:
+        if folder not in ("browser", "images", "videos"):
+            raise HTTPException(status_code=404, detail="Unknown media folder.")
+        if Path(filename).name != filename or filename in ("", ".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid filename.")
+        target = media_root / folder / filename
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Media file not found.")
+        return FileResponse(target)
 
     if ui_dist_dir.is_dir():
         assets_dir = ui_dist_dir / "assets"
@@ -1115,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
             env_path=args.env_file,
             chat_db_path=state_dir / "chat.db",
             stats_db_path=state_dir / "stats.db",
+            media_db_path=state_dir / "media.db",
             settings_path=state_dir / "settings.json",
             dist_dir=args.dist_dir,
         )

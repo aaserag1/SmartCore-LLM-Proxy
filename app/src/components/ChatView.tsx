@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bot,
+  Globe,
   KeyRound,
   MessageSquarePlus,
   Send,
@@ -8,7 +9,7 @@ import {
   Trash2,
   User,
 } from "lucide-react";
-import { api } from "../api";
+import { api, getApiBase } from "../api";
 import type {
   ChatMessage,
   ConversationDetail,
@@ -34,6 +35,7 @@ export function ChatView({
   const [selectedModel, setSelectedModel] = useState<string>(models[0] || "smart-core");
   const [preferredProvider, setPreferredProvider] = useState<string>("");
   const [preferredKeyIndex, setPreferredKeyIndex] = useState<number | null>(null);
+  const [useBrowser, setUseBrowser] = useState(false);
   const [input, setInput] = useState("");
   const [streamingText, setStreamingText] = useState("");
   const [streamMeta, setStreamMeta] = useState<Record<string, unknown> | null>(null);
@@ -141,6 +143,7 @@ export function ChatView({
           model: selectedModel,
           preferred_provider: preferredProvider || null,
           preferred_key_index: preferredKeyIndex,
+          use_browser: useBrowser,
         },
         (ev) => {
           if (ev.type === "meta") {
@@ -269,6 +272,18 @@ export function ChatView({
               </select>
             </div>
           )}
+
+          <button
+            onClick={() => setUseBrowser((v) => !v)}
+            className={`ms-auto inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
+              useBrowser
+                ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-300"
+                : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            {t.useBrowserTool}
+          </button>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4">
@@ -279,6 +294,9 @@ export function ChatView({
               </div>
               <h3 className="text-base font-semibold text-white">{t.emptyChatTitle}</h3>
               <p className="mt-1 max-w-md text-sm text-slate-400">{t.emptyChatDesc}</p>
+              <p className="mt-2 rounded-lg bg-slate-800/70 px-3 py-1 text-xs text-cyan-300">
+                {t.chatToolsHint}
+              </p>
             </div>
           ) : (
             <>
@@ -345,6 +363,37 @@ export function ChatView({
   );
 }
 
+function renderSafeContent(content: string) {
+  const regex = /!\[([^\]]*)\]\((\/api\/media\/files\/(?:browser|images|videos)\/[A-Za-z0-9_.\-]+)\)/g;
+  const parts: Array<{ kind: "text"; text: string } | { kind: "image"; alt: string; url: string }> = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push({ kind: "text", text: content.slice(lastIndex, match.index) });
+    }
+    parts.push({ kind: "image", alt: match[1] || "Media", url: match[2] });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < content.length) {
+    parts.push({ kind: "text", text: content.slice(lastIndex) });
+  }
+  return parts.map((part, idx) =>
+    part.kind === "text" ? (
+      <div key={idx} className="whitespace-pre-wrap break-words">
+        {part.text}
+      </div>
+    ) : (
+      <img
+        key={idx}
+        src={`${getApiBase()}${part.url}`}
+        alt={part.alt}
+        className="my-2 max-h-72 rounded-xl border border-slate-700 object-contain"
+      />
+    )
+  );
+}
+
 function MessageBubble({
   message,
   t,
@@ -367,7 +416,7 @@ function MessageBubble({
             : "bg-slate-800/70 text-slate-100 ring-1 ring-slate-700/80"
         }`}
       >
-        <div className="whitespace-pre-wrap break-words">{message.content}</div>
+        {renderSafeContent(message.content)}
         {!isUser && (message.provider || message.model_used) && (
           <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-700/60 pt-2 text-[11px] text-slate-400">
             <span className="rounded bg-slate-900 px-1.5 py-0.5 text-cyan-300">

@@ -142,7 +142,7 @@ npm start
 .\desktop\build-win.ps1
 ```
 
-Phase 1 ships the Dashboard, Key Vault, Multi-Model Chat, and Integrations. Phase 2 modules (Playwright Browser Automation, BYOK Image Studio, and Video Generation) are tracked on the Studio Settings & Modules panel.
+Phase 1 and Phase 2 ship together: Dashboard, Key Vault, Multi-Model Chat (`/web` & `/image` commands), Integrations, Playwright Browser Agent (headless or visible browser + AI Web Tasks), Image Studio (BYOK: Gemini / OpenAI / fal.ai), and Video Studio (BYOK: Google Veo / fal.ai).
 
 ### 4. Routing presets & multi-key pooling
 

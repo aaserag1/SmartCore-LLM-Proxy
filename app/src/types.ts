@@ -1,6 +1,14 @@
 export type Language = "ar" | "en";
 
-export type TabId = "dashboard" | "chat" | "keys" | "integrations" | "settings";
+export type TabId =
+  | "dashboard"
+  | "chat"
+  | "browser"
+  | "images"
+  | "videos"
+  | "keys"
+  | "integrations"
+  | "settings";
 
 export interface GatewayStatus {
   status: "stopped" | "starting" | "running" | "error";
@@ -147,4 +155,56 @@ export interface CapabilityModule {
   id: string;
   name: string;
   status: "ready" | "planned_phase_2";
+}
+
+export interface BrowserState {
+  active: boolean;
+  engine: string;
+  headless: boolean;
+  url: string;
+  title: string;
+  text_excerpt: string;
+  links: Array<{ text: string; href: string }>;
+  inputs: Array<{
+    tag: string;
+    type: string;
+    id: string;
+    name: string;
+    placeholder: string;
+    text: string;
+  }>;
+  screenshot_file: string;
+  screenshot_url: string;
+  updated_at?: string;
+}
+
+export interface BrowserTaskResult {
+  answer: string;
+  state: BrowserState;
+  steps: Array<{
+    step: number;
+    action: string;
+    target: string;
+    reason?: string;
+    screenshot_url?: string;
+  }>;
+}
+
+export interface MediaAsset {
+  id: string;
+  kind: "image" | "video";
+  prompt: string;
+  provider: string;
+  model: string;
+  status: "queued" | "running" | "completed" | "failed";
+  file_name: string;
+  file_url: string;
+  mime_type: string;
+  aspect_ratio: string;
+  duration_seconds: number;
+  key_label: string;
+  operation_name: string;
+  error: string;
+  created_at: string;
+  updated_at: string;
 }

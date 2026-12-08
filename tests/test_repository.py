@@ -29,6 +29,8 @@ class RepositoryTests(unittest.TestCase):
             "scripts/stats.py",
             "scripts/metrics_callback.py",
             "scripts/chat_engine.py",
+            "scripts/browser_agent.py",
+            "scripts/media_studio.py",
             "scripts/studio_api.py",
             "app/package.json",
             "desktop/package.json",

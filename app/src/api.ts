@@ -1,4 +1,6 @@
 import type {
+  BrowserState,
+  BrowserTaskResult,
   CapabilityModule,
   ConversationDetail,
   ConversationSummary,
@@ -8,6 +10,7 @@ import type {
   HealthResponse,
   IntegrationsResponse,
   KeyInventoryResponse,
+  MediaAsset,
   PresetItem,
   StatsResponse,
   StudioSettings,
@@ -135,6 +138,7 @@ export const api = {
       preferred_provider?: string | null;
       preferred_key_index?: number | null;
       temperature?: number;
+      use_browser?: boolean;
     },
     onEvent: (ev: Record<string, unknown>) => void
   ): Promise<void> {
@@ -170,4 +174,61 @@ export const api = {
       }
     }
   },
+
+  browserStatus: () => requestJson<BrowserState>("/api/browser/status"),
+  browserNavigate: (url: string, headless?: boolean) =>
+    requestJson<BrowserState>("/api/browser/navigate", {
+      method: "POST",
+      body: JSON.stringify({ url, headless }),
+    }),
+  browserClick: (selector: string) =>
+    requestJson<BrowserState>("/api/browser/click", {
+      method: "POST",
+      body: JSON.stringify({ selector }),
+    }),
+  browserFill: (selector: string, value: string, submit = false) =>
+    requestJson<BrowserState>("/api/browser/fill", {
+      method: "POST",
+      body: JSON.stringify({ selector, value, submit }),
+    }),
+  browserScreenshot: () =>
+    requestJson<BrowserState>("/api/browser/screenshot", { method: "POST" }),
+  browserClose: () =>
+    requestJson<BrowserState>("/api/browser/close", { method: "POST" }),
+  browserTask: (body: {
+    task: string;
+    start_url?: string;
+    model: string;
+    headless: boolean;
+  }) =>
+    requestJson<BrowserTaskResult>("/api/browser/task", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  listImages: () => requestJson<{ items: MediaAsset[] }>("/api/media/images"),
+  generateImage: (body: {
+    prompt: string;
+    provider: string;
+    model: string;
+    aspect_ratio: string;
+  }) =>
+    requestJson<MediaAsset>("/api/media/images", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  listVideos: () => requestJson<{ items: MediaAsset[] }>("/api/media/videos"),
+  generateVideo: (body: {
+    prompt: string;
+    provider: string;
+    model: string;
+    aspect_ratio: string;
+    duration_seconds: number;
+  }) =>
+    requestJson<MediaAsset>("/api/media/videos", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getMediaJob: (id: string) => requestJson<MediaAsset>(`/api/media/jobs/${id}`),
 };
