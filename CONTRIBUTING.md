@@ -22,7 +22,7 @@ Activate the virtual environment, then run:
 
 ```bash
 python -m unittest discover -s tests -v
-python scripts/check_config.py config.yaml
+python scripts/check_config.py config.yaml --check-versions
 ```
 
 To test the actual proxy, copy `.env.example` to `.env`, add test credentials with limited permissions, and install `requirements.txt`.

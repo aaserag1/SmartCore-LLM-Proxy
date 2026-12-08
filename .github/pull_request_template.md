@@ -4,7 +4,7 @@
 
 ## Validation
 
-- [ ] `python scripts/check_config.py config.yaml`
+- [ ] `python scripts/check_config.py config.yaml --check-versions`
 - [ ] `python -m unittest discover -s tests -v`
 - [ ] I tested the affected launch path when applicable.
 

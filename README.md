@@ -1,13 +1,13 @@
 # SmartCore LLM Proxy
 
-[](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml)
-[License: MIT](https://www.google.com/search?q=LICENSE)
-[](https://www.python.org/)
-[PRs Welcome](https://www.google.com/search?q=CONTRIBUTING.md)
+[![CI](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-An OpenAI-compatible local gateway that routes LLM requests through LiteLLM, retries transient failures, and falls back from Gemini to DeepSeek without changing your application's API integration.
+An OpenAI-compatible local gateway that routes LLM requests through LiteLLM, balances traffic across multi-key pools, retries transient failures, and falls back from Gemini to DeepSeek (or other presets) without changing your application's API integration.
 
-> اقرأ [الدليل العربي](https://github.com/aaserag1/SmartCore-LLM-Proxy/blob/main/READMEar.md).
+> اقرأ [الدليل العربي](READMEar.md).
 
 ## Architecture & Routing Flow
 
@@ -17,15 +17,15 @@ flowchart LR
     Gateway["SmartCore Gateway\nhttp://127.0.0.1:4000/v1"]
 
     subgraph FastRoute ["Model: smart-core"]
-        GFlash["Primary: Gemini 2.5 Flash"]
+        GFlash["Primary: Gemini 2.5 Flash\n(Single or Multi-Key Pool)"]
         DSChat["Fallback: DeepSeek Chat"]
-        GFlash -->|"Retry / Timeout / 429"| DSChat
+        GFlash -->|"Retry / Timeout / 429 / Context"| DSChat
     end
 
     subgraph ReasonRoute ["Model: smart-reasoning"]
-        GPro["Primary: Gemini 2.5 Pro"]
+        GPro["Primary: Gemini 2.5 Pro\n(Single or Multi-Key Pool)"]
         DSReason["Fallback: DeepSeek Reasoner"]
-        GPro -->|"Retry / Timeout / 429"| DSReason
+        GPro -->|"Retry / Timeout / 429 / Context"| DSReason
     end
 
     Client -->|"Bearer LITELLM_MASTER_KEY"| Gateway
@@ -35,12 +35,12 @@ flowchart LR
 
 ## Why SmartCore?
 
-- One OpenAI-compatible endpoint for Hermes AI, Open WebUI, Cline, Continue.dev, scripts, and backend services.
+- One OpenAI-compatible endpoint for Hermes AI, Open WebUI, Cline, Roo Code, Continue.dev, scripts, and backend services.
 - Automatic retries, request timeouts, context-window fallbacks, and provider fallback (`smart-core` for fast chat, `smart-reasoning` for deep reasoning).
-- Provider credentials are read from environment variables, never stored in the tracked configuration.
-- Localhost-only defaults, one-command `.env` initialization (`--init`), and built-in gateway diagnostics (`--doctor`).
-- Windows, macOS, Linux, and Docker Compose launch options with synchronized LiteLLM versions.
-- Configuration validation and GitHub Actions checks for safer contributions.
+- Multi-key load balancing out of the box (`GEMINI_API_KEYS=key1,key2`, `DEEPSEEK_API_KEYS=key1,key2`) without writing raw secrets into YAML.
+- Built-in routing presets (`default`, `free-tier`, `coding`), one-command `.env` initialization (`--init`), partial-provider startup (`--allow-partial-providers`), gateway diagnostics (`--doctor`), and zero-DB local usage stats (`--stats`).
+- Localhost-only defaults (`127.0.0.1:4000`) and master-key authentication.
+- Windows, macOS, Linux, and Docker Compose launch options with CI-checked LiteLLM version parity.
 
 SmartCore improves resilience, but it cannot guarantee uptime: availability still depends on your network, provider accounts, quotas, and the models you configure.
 
@@ -56,10 +56,12 @@ python -m venv .venv
 
 Activate the environment:
 
-```bash
+```powershell
 # Windows PowerShell
 .\.venv\Scripts\Activate.ps1
+```
 
+```bash
 # macOS / Linux
 source .venv/bin/activate
 ```
@@ -71,7 +73,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-### 2. Configure secrets
+### 2. Initialize `.env` and secrets
 
 Initialize `.env` automatically (creates `.env` from `.env.example` and generates a secure `LITELLM_MASTER_KEY`):
 
@@ -79,13 +81,13 @@ Initialize `.env` automatically (creates `.env` from `.env.example` and generate
 python scripts/start_proxy.py --init
 ```
 
-Then open `.env` and fill in your provider keys:
+Then open `.env` and add your provider credentials:
 
-- `GEMINI_API_KEY`: your Google AI Studio API key.
-- `DEEPSEEK_API_KEY`: your DeepSeek API key.
+- `GEMINI_API_KEY`: your Google AI Studio API key (or `GEMINI_API_KEYS=k1,k2` for multi-key load balancing).
+- `DEEPSEEK_API_KEY`: your DeepSeek API key (or `DEEPSEEK_API_KEYS=k1,k2`).
 - `LITELLM_MASTER_KEY`: auto-generated private gateway key beginning with `sk-`.
 
-The tracked [config.yaml](https://www.google.com/search?q=config.yaml) contains only environment-variable references. Never commit `.env` or real credentials.
+The tracked [`config.yaml`](config.yaml) contains only `os.environ/...` references. Never commit `.env` or real credentials.
 
 ### 3. Validate, diagnose, and run
 
@@ -95,7 +97,7 @@ python scripts/start_proxy.py --doctor
 python scripts/start_proxy.py
 ```
 
-If you only have one provider key configured so far, you can start in partial-provider mode:
+If you only have one provider key configured so far, start in partial-provider mode:
 
 ```bash
 python scripts/start_proxy.py --allow-partial-providers
@@ -117,7 +119,42 @@ Platform shortcuts are also available:
 
 The default endpoint is `http://127.0.0.1:4000/v1`.
 
-### 4. Connect a client (Hermes AI, Open WebUI, Cline, Continue)
+### 4. Routing presets & multi-key pooling
+
+Inspect or switch built-in presets at any time:
+
+```bash
+python scripts/presets.py --list
+python scripts/start_proxy.py --preset free-tier --check-only
+python scripts/start_proxy.py --init --preset coding
+```
+
+| Preset | Models Included | Best For |
+| --- | --- | --- |
+| `default` | `smart-core`, `smart-reasoning` | Gemini primary + DeepSeek fallback |
+| `free-tier` | `smart-core`, `smart-reasoning`, `groq-fast`, `openrouter-free` | Free/low-cost multi-provider fallback chain |
+| `coding` | `smart-fast`, `smart-core`, `smart-reasoning` | Coding agents (`Hermes AI`, `Cline`, `Roo Code`, `Continue`) |
+
+To balance load across multiple keys for any provider (for example `GEMINI_API_KEY`), define `GEMINI_API_KEYS=key1,key2` (or `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`) in `.env`. SmartCore expands them into load-balanced deployments in memory/temporary `.smartcore/runtime_config.yaml` using environment references only.
+
+### 5. Local usage stats & diagnostics
+
+Check local request counts, provider split, fallback rate, latency, and token totals (no prompts or API keys are stored):
+
+```bash
+python scripts/start_proxy.py --stats
+python scripts/stats.py --hours 24 --json
+python scripts/start_proxy.py --reset-stats
+```
+
+Run the standalone doctor check (add `--offline` to skip upstream API probes):
+
+```bash
+python scripts/doctor.py
+python scripts/doctor.py --offline --allow-partial-providers
+```
+
+### 6. Connect a client (Hermes AI, Cline, Continue, Open WebUI, SDKs)
 
 Use these values in any OpenAI-compatible client:
 
@@ -127,7 +164,25 @@ Use these values in any OpenAI-compatible client:
 | API key | The value of `LITELLM_MASTER_KEY` |
 | Model | `smart-core` (fast) or `smart-reasoning` (deep reasoning) |
 
-Test the gateway:
+#### Client snippets
+
+- **OpenAI Python SDK:**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:4000/v1",
+    api_key="YOUR_LITELLM_MASTER_KEY",
+)
+resp = client.chat.completions.create(
+    model="smart-core",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(resp.choices[0].message.content)
+```
+
+- **cURL test:**
 
 ```bash
 curl http://127.0.0.1:4000/v1/chat/completions \
@@ -135,6 +190,8 @@ curl http://127.0.0.1:4000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"smart-core","messages":[{"role":"user","content":"Hello!"}]}'
 ```
+
+- **Cline / Roo Code / Continue.dev / Open WebUI:** Select **OpenAI Compatible**, set Base URL to `http://127.0.0.1:4000/v1`, API Key to your `LITELLM_MASTER_KEY`, and Model ID to `smart-core` or `smart-reasoning`.
 
 | Model Group | Primary Model | Fallback Model | Use Case |
 | --- | --- | --- | --- |
@@ -157,23 +214,22 @@ Stop it with:
 docker compose down
 ```
 
-The container port is published only on `127.0.0.1` by default.
+The container port is published only on `127.0.0.1` by default, and the image tag is kept synchronized with `requirements.txt` and verified in CI.
 
-## Customize routing & diagnostics
+## Customize routing & validation
 
 Edit `config.yaml` to add a provider or deployment. Keep every credential as an `os.environ/VARIABLE_NAME` reference.
 
 Deployments sharing the same `model_name` form a load-balanced pool. A different model group can be placed in `router_settings.fallbacks` or `router_settings.context_window_fallbacks`. Run this after every change:
 
 ```bash
-python scripts/check_config.py config.yaml
+python scripts/check_config.py config.yaml --check-versions
 ```
 
-Use `--check-env` to also verify that all referenced variables are populated, or run the doctor script to inspect config, environment secrets, and live gateway endpoints:
+Use `--check-env` to also verify that all referenced variables are populated:
 
 ```bash
 python scripts/check_config.py config.yaml --env-file .env --check-env
-python scripts/doctor.py
 ```
 
 See the [LiteLLM provider documentation](https://docs.litellm.ai/docs/providers) for supported provider prefixes and parameters.
@@ -188,16 +244,16 @@ See the [LiteLLM provider documentation](https://docs.litellm.ai/docs/providers)
 
 ## Contributing
 
-Issues and pull requests are welcome! Check the [open issues](https://www.google.com/search?q=https://github.com/aaserag1/SmartCore-LLM-Proxy/issues) for `good first issue` tasks, read [CONTRIBUTING.md](https://www.google.com/search?q=CONTRIBUTING.md), follow the [Code of Conduct](https://www.google.com/search?q=CODE_OF_CONDUCT.md), and run:
+Issues and pull requests are welcome! Check the [open issues](https://github.com/aaserag1/SmartCore-LLM-Proxy/issues) for `good first issue` tasks, read [CONTRIBUTING.md](CONTRIBUTING.md), follow the [Code of Conduct](CODE_OF_CONDUCT.md), and run:
 
 ```bash
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
-python scripts/check_config.py config.yaml
+python scripts/check_config.py config.yaml --check-versions
 ```
 
 ## License
 
-Released under the [MIT License](https://www.google.com/search?q=LICENSE).
+Released under the [MIT License](LICENSE).
 
 Created by Ahmed Adel (Abo Adel) and open to community contributions.

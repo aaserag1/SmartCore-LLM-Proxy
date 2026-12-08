@@ -5,6 +5,9 @@
 *.pem
 *.key
 
+# SmartCore runtime state (generated configs and local usage metrics)
+.smartcore/
+
 # Python
 .venv/
 venv/

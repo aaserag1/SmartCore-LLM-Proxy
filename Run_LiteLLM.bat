@@ -2,12 +2,19 @@
 setlocal
 pushd "%~dp0"
 
-set "SMARTCORE_PYTHON=python"
+set "SMARTCORE_PYTHON="
 set "SMARTCORE_PYTHON_ARGS="
-python --version >nul 2>nul
-if errorlevel 1 (
-    set "SMARTCORE_PYTHON=%LocalAppData%\Programs\Python\Launcher\py.exe"
-    set "SMARTCORE_PYTHON_ARGS=-3"
+
+if exist ".venv\Scripts\python.exe" (
+    set "SMARTCORE_PYTHON=.venv\Scripts\python.exe"
+) else (
+    python --version >nul 2>nul
+    if not errorlevel 1 (
+        set "SMARTCORE_PYTHON=python"
+    ) else (
+        set "SMARTCORE_PYTHON=%LocalAppData%\Programs\Python\Launcher\py.exe"
+        set "SMARTCORE_PYTHON_ARGS=-3"
+    )
 )
 
 if not "%SMARTCORE_PYTHON%"=="python" if not exist "%SMARTCORE_PYTHON%" (
