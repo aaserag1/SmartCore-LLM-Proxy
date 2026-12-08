@@ -1,0 +1,1130 @@
+#!/usr/bin/env python3
+"""Local Control Plane & Chat API server for SmartCore Studio."""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+from collections import deque
+from contextlib import asynccontextmanager
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import urllib.request
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from chat_engine import ChatStore, stream_chat_completion  # noqa: E402
+from check_config import (  # noqa: E402
+    collect_environment_references,
+    ensure_env_file,
+    find_litellm_executable,
+    generate_master_key,
+    load_env_file,
+    mask_secret,
+    parse_env_file,
+    read_config,
+    resolve_listener_address,
+    resolve_provider_keys,
+    split_key_values,
+    update_env_variables,
+)
+from doctor import probe_provider_key, run_diagnostics  # noqa: E402
+from metrics_callback import SmartCoreMetricsLogger  # noqa: E402
+from presets import PRESETS, get_preset_names, write_preset_config  # noqa: E402
+from stats import reset_stats, summarize_stats  # noqa: E402
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SETTINGS_PATH = PROJECT_ROOT / ".smartcore" / "settings.json"
+DEFAULT_DIST_DIR = PROJECT_ROOT / "app" / "dist"
+
+try:
+    from fastapi import Request
+    from pydantic import BaseModel, Field
+except ImportError:  # pragma: no cover - fallback when fastapi/pydantic not installed
+    Request = Any  # type: ignore[misc,assignment]
+
+    class BaseModel:  # type: ignore[no-redef]
+        pass
+
+    def Field(*_args: Any, **_kwargs: Any) -> Any:  # type: ignore[no-redef]
+        return None
+
+
+class GatewayStartBody(BaseModel):
+    host: str | None = None
+    port: int | None = None
+    allow_partial_providers: bool | None = None
+
+
+class KeyUpdateBody(BaseModel):
+    env_var: str
+    keys: list[str] | None = None
+    raw_keys: str | None = None
+
+
+class KeyActionBody(BaseModel):
+    env_var: str
+    index: int = Field(ge=1)
+
+
+class KeyProbeBody(BaseModel):
+    provider: str
+    env_var: str
+    index: int = Field(default=1, ge=1)
+
+
+class PresetApplyBody(BaseModel):
+    preset: str
+    restart_if_running: bool = True
+
+
+class SettingsBody(BaseModel):
+    language: str | None = None
+    auto_start_gateway: bool | None = None
+    allow_partial_providers: bool | None = None
+    host: str | None = None
+    port: int | None = None
+
+
+class ChatCreateBody(BaseModel):
+    title: str = "New Chat"
+    model: str = "smart-core"
+
+
+class ChatMessageBody(BaseModel):
+    content: str
+    model: str = "smart-core"
+    preferred_provider: str | None = None
+    preferred_key_index: int | None = None
+    temperature: float = 0.7
+    stream: bool = True
+
+
+def _effective_env(env_path: Path) -> dict[str, str]:
+    merged = dict(os.environ)
+    if env_path.is_file():
+        merged.update(parse_env_file(env_path))
+    return merged
+
+
+class GatewayProcessManager:
+    """Manage the local LiteLLM proxy process cleanly across platforms."""
+
+    def __init__(self, *, project_root: Path, config_path: Path, env_path: Path) -> None:
+        self.project_root = project_root
+        self.config_path = config_path
+        self.env_path = env_path
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._logs: deque[str] = deque(maxlen=400)
+        self._started_at: float | None = None
+        self._host = "127.0.0.1"
+        self._port = 4000
+        self._allow_partial = False
+        self._last_error: str | None = None
+
+    def _append_log(self, line: str) -> None:
+        clean = line.rstrip("\r\n")
+        if clean:
+            self._logs.append(clean)
+
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                self._append_log(line)
+        except Exception:
+            pass
+
+    def _probe_liveliness(self, host: str, port: int) -> bool:
+        probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        try:
+            with socket.create_connection((probe_host, port), timeout=0.6):
+                pass
+        except OSError:
+            return False
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(
+                f"http://{probe_host}:{port}/health/liveliness", timeout=1.2
+            ) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            host = self._host
+            port = self._port
+            started_at = self._started_at
+            last_error = self._last_error
+            allow_partial = self._allow_partial
+
+        if proc is None:
+            state = "running" if self._probe_liveliness(host, port) else "stopped"
+            pid = None
+        elif proc.poll() is not None:
+            code = proc.returncode
+            with self._lock:
+                self._proc = None
+                self._started_at = None
+                if code != 0:
+                    self._last_error = f"Gateway exited with code {code}."
+                last_error = self._last_error
+            state = "error" if code != 0 else "stopped"
+            pid = None
+        else:
+            pid = proc.pid
+            state = "running" if self._probe_liveliness(host, port) else "starting"
+
+        return {
+            "status": state,
+            "pid": pid,
+            "host": host,
+            "port": port,
+            "url": f"http://{host}:{port}/v1",
+            "allow_partial_providers": allow_partial,
+            "uptime_seconds": round(time.time() - started_at, 1) if started_at and pid else 0.0,
+            "last_error": last_error,
+        }
+
+    def start(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        allow_partial_providers: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self.status()
+
+            env_map = _effective_env(self.env_path)
+            resolved_host, resolved_port = resolve_listener_address(host, port, env_map)
+            self._host = resolved_host
+            self._port = resolved_port
+            self._allow_partial = allow_partial_providers
+            self._last_error = None
+            self._logs.clear()
+
+            if not getattr(sys, "frozen", False) and find_litellm_executable():
+                cmd = [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "start_proxy.py"),
+                    "--config",
+                    str(self.config_path),
+                    "--env-file",
+                    str(self.env_path),
+                    "--host",
+                    resolved_host,
+                    "--port",
+                    str(resolved_port),
+                ]
+                if allow_partial_providers:
+                    cmd.append("--allow-partial-providers")
+            else:
+                exe_or_script = (
+                    [sys.executable]
+                    if getattr(sys, "frozen", False)
+                    else [sys.executable, str(SCRIPTS_DIR / "studio_api.py")]
+                )
+                cmd = [
+                    *exe_or_script,
+                    "--mode",
+                    "gateway",
+                    "--host",
+                    resolved_host,
+                    "--port",
+                    str(resolved_port),
+                    "--config",
+                    str(self.config_path),
+                    "--env-file",
+                    str(self.env_path),
+                    "--data-dir",
+                    str(self.project_root),
+                ]
+
+            child_env = os.environ.copy()
+            child_env["PYTHONUNBUFFERED"] = "1"
+            child_env.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+            child_env.setdefault("SMARTCORE_DATA_DIR", str(self.project_root))
+            existing_no_proxy = child_env.get("NO_PROXY", "")
+            if "127.0.0.1" not in existing_no_proxy:
+                child_env["NO_PROXY"] = (
+                    f"127.0.0.1,localhost,{existing_no_proxy}".strip(",")
+                )
+
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=self.project_root,
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            self._started_at = time.time()
+            threading.Thread(
+                target=self._reader_loop, args=(self._proc,), daemon=True
+            ).start()
+
+        return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._started_at = None
+
+        if proc is not None and proc.poll() is None:
+            self._append_log("[INFO] Stopping SmartCore gateway...")
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                )
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        return self.status()
+
+    def restart(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        allow_partial_providers: bool = False,
+    ) -> dict[str, Any]:
+        self.stop()
+        return self.start(
+            host=host,
+            port=port,
+            allow_partial_providers=allow_partial_providers,
+        )
+
+    def logs(self) -> list[str]:
+        return list(self._logs)
+
+
+def _load_studio_settings(path: Path) -> dict[str, Any]:
+    defaults = {
+        "language": "ar",
+        "auto_start_gateway": False,
+        "allow_partial_providers": True,
+        "host": "127.0.0.1",
+        "port": 4000,
+    }
+    if path.is_file():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                defaults.update(saved)
+        except Exception:
+            pass
+    return defaults
+
+
+def _save_studio_settings(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    current = _load_studio_settings(path)
+    current.update(data)
+    path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    return current
+
+
+def _active_preset_name(config: dict[str, Any]) -> str:
+    for name, preset in PRESETS.items():
+        if config == preset.config:
+            return name
+    return "custom"
+
+
+def _build_key_inventory(config_path: Path, env_path: Path) -> dict[str, Any]:
+    env_map = _effective_env(env_path)
+    config = read_config(config_path)
+
+    known_providers = [
+        ("gemini", "GEMINI_API_KEY", "Google Gemini (AI Studio)"),
+        ("deepseek", "DEEPSEEK_API_KEY", "DeepSeek"),
+        ("groq", "GROQ_API_KEY", "Groq"),
+        ("openrouter", "OPENROUTER_API_KEY", "OpenRouter"),
+    ]
+    providers: list[dict[str, Any]] = []
+    seen_vars: set[str] = set()
+
+    for provider_id, var_name, label in known_providers:
+        seen_vars.add(var_name)
+        keys = resolve_provider_keys(var_name, env_map)
+        providers.append(
+            {
+                "provider": provider_id,
+                "env_var": var_name,
+                "pool_var": f"{var_name}S",
+                "label": label,
+                "configured": len(keys) > 0,
+                "key_count": len(keys),
+                "keys": [
+                    {"index": idx, "masked": mask_secret(val)}
+                    for idx, val in enumerate(keys, start=1)
+                ],
+            }
+        )
+
+    master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+    return {
+        "env_exists": env_path.is_file(),
+        "master_key": {
+            "configured": bool(master_key),
+            "valid": master_key.startswith("sk-") and len(master_key) >= 24,
+            "masked": mask_secret(master_key) if master_key else "",
+            "value": master_key,
+        },
+        "providers": providers,
+        "available_models": [
+            str(dep["model_name"])
+            for dep in config.get("model_list", [])
+            if isinstance(dep, dict) and dep.get("model_name")
+        ],
+    }
+
+
+def _rewrite_provider_pool_env(
+    env_path: Path, example_path: Path, env_var: str, keys: list[str]
+) -> None:
+    """Persist a provider's key list cleanly into single + plural env vars."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in keys:
+        val = item.strip()
+        if val and val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+
+    env_map = parse_env_file(env_path) if env_path.is_file() else {}
+    updates: dict[str, str | None] = {}
+    # Clear old numbered variables for this provider so UI edits stay canonical
+    for existing_name in list(env_map):
+        if existing_name.startswith(f"{env_var}_") and existing_name[len(env_var) + 1 :].isdigit():
+            updates[existing_name] = None
+
+    pool_var = f"{env_var}S" if not env_var.endswith("S") else env_var
+    if not cleaned:
+        updates[env_var] = ""
+        updates[pool_var] = None
+    elif len(cleaned) == 1:
+        updates[env_var] = cleaned[0]
+        updates[pool_var] = None
+    else:
+        updates[env_var] = cleaned[0]
+        updates[pool_var] = ",".join(cleaned[1:])
+
+    update_env_variables(env_path, updates, example_path=example_path)
+    for k, v in updates.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def create_app(
+    *,
+    project_root: Path = PROJECT_ROOT,
+    config_path: Path | None = None,
+    env_path: Path | None = None,
+    chat_db_path: Path | None = None,
+    stats_db_path: Path | None = None,
+    settings_path: Path | None = None,
+    dist_dir: Path | None = None,
+) -> Any:
+    """Create the FastAPI application for SmartCore Studio."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import FileResponse, StreamingResponse
+    from fastapi.staticfiles import StaticFiles
+
+    cfg_path = config_path or (project_root / "config.yaml")
+    env_file = env_path or (project_root / ".env")
+    example_file = project_root / ".env.example"
+    cfg_settings_path = settings_path or (project_root / ".smartcore" / "settings.json")
+    ui_dist_dir = dist_dir or (project_root / "app" / "dist")
+
+    chat_store = ChatStore(chat_db_path)
+    stats_logger = SmartCoreMetricsLogger(db_path=stats_db_path)
+    gateway = GatewayProcessManager(
+        project_root=project_root, config_path=cfg_path, env_path=env_file
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if not env_file.exists():
+            ensure_env_file(env_file, example_file)
+        settings = _load_studio_settings(cfg_settings_path)
+        if settings.get("auto_start_gateway"):
+            try:
+                gateway.start(
+                    host=settings.get("host"),
+                    port=settings.get("port"),
+                    allow_partial_providers=bool(settings.get("allow_partial_providers", True)),
+                )
+            except Exception:
+                pass
+        yield
+        gateway.stop()
+
+    atexit.register(gateway.stop)
+
+    app = FastAPI(title="SmartCore Studio API", version="2.0.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|file://.*)$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        config = read_config(cfg_path)
+        settings = _load_studio_settings(cfg_settings_path)
+        return {
+            "ok": True,
+            "version": "2.0.0",
+            "gateway": gateway.status(),
+            "active_preset": _active_preset_name(config),
+            "settings": settings,
+            "models": list(
+                dict.fromkeys(
+                    str(d["model_name"])
+                    for d in config.get("model_list", [])
+                    if isinstance(d, dict) and d.get("model_name")
+                )
+            ),
+        }
+
+    @app.get("/api/capabilities")
+    def api_capabilities() -> dict[str, Any]:
+        return {
+            "phase": 1,
+            "modules": [
+                {"id": "gateway", "name": "LiteLLM OpenAI Gateway", "status": "ready"},
+                {"id": "multi_key", "name": "Multi-Key Pool & Auto Fallback", "status": "ready"},
+                {"id": "chat", "name": "Built-in Multi-Model Chat", "status": "ready"},
+                {"id": "integrations", "name": "IDE & Client Integrations", "status": "ready"},
+                {"id": "browser_agent", "name": "Browser Automation (Playwright)", "status": "planned_phase_2"},
+                {"id": "image_studio", "name": "Image Generation (BYOK)", "status": "planned_phase_2"},
+                {"id": "video_studio", "name": "Video Generation (BYOK)", "status": "planned_phase_2"},
+            ],
+        }
+
+    @app.post("/api/gateway/start")
+    def api_gateway_start(body: GatewayStartBody | None = None) -> dict[str, Any]:
+        settings = _load_studio_settings(cfg_settings_path)
+        payload = body or GatewayStartBody()
+        allow_partial = (
+            payload.allow_partial_providers
+            if payload.allow_partial_providers is not None
+            else bool(settings.get("allow_partial_providers", True))
+        )
+        try:
+            return gateway.start(
+                host=payload.host or settings.get("host"),
+                port=payload.port or settings.get("port"),
+                allow_partial_providers=allow_partial,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/gateway/stop")
+    def api_gateway_stop() -> dict[str, Any]:
+        return gateway.stop()
+
+    @app.post("/api/gateway/restart")
+    def api_gateway_restart(body: GatewayStartBody | None = None) -> dict[str, Any]:
+        settings = _load_studio_settings(cfg_settings_path)
+        payload = body or GatewayStartBody()
+        allow_partial = (
+            payload.allow_partial_providers
+            if payload.allow_partial_providers is not None
+            else bool(settings.get("allow_partial_providers", True))
+        )
+        return gateway.restart(
+            host=payload.host or settings.get("host"),
+            port=payload.port or settings.get("port"),
+            allow_partial_providers=allow_partial,
+        )
+
+    @app.get("/api/gateway/logs")
+    def api_gateway_logs() -> dict[str, Any]:
+        return {"lines": gateway.logs()}
+
+    @app.get("/api/keys")
+    def api_get_keys() -> dict[str, Any]:
+        return _build_key_inventory(cfg_path, env_file)
+
+    @app.put("/api/keys")
+    def api_update_keys(body: KeyUpdateBody) -> dict[str, Any]:
+        if not body.env_var.isidentifier():
+            raise HTTPException(status_code=400, detail="Invalid environment variable name.")
+        if body.keys is not None:
+            key_list = body.keys
+        elif body.raw_keys is not None:
+            key_list = split_key_values(body.raw_keys)
+        else:
+            raise HTTPException(status_code=400, detail="Provide keys or raw_keys.")
+        _rewrite_provider_pool_env(env_file, example_file, body.env_var, key_list)
+        return _build_key_inventory(cfg_path, env_file)
+
+    @app.post("/api/keys/add")
+    def api_add_keys(body: KeyUpdateBody) -> dict[str, Any]:
+        if not body.env_var.isidentifier():
+            raise HTTPException(status_code=400, detail="Invalid environment variable name.")
+        additions = (
+            body.keys
+            if body.keys is not None
+            else split_key_values(body.raw_keys or "")
+        )
+        if not additions:
+            raise HTTPException(status_code=400, detail="Provide at least one key to add.")
+        existing = resolve_provider_keys(body.env_var, _effective_env(env_file))
+        _rewrite_provider_pool_env(
+            env_file, example_file, body.env_var, existing + additions
+        )
+        return _build_key_inventory(cfg_path, env_file)
+
+    @app.post("/api/keys/promote")
+    def api_promote_key(body: KeyActionBody) -> dict[str, Any]:
+        env_map = _effective_env(env_file)
+        keys = resolve_provider_keys(body.env_var, env_map)
+        if body.index > len(keys):
+            raise HTTPException(status_code=404, detail="Key index out of range.")
+        selected = keys.pop(body.index - 1)
+        keys.insert(0, selected)
+        _rewrite_provider_pool_env(env_file, example_file, body.env_var, keys)
+        return _build_key_inventory(cfg_path, env_file)
+
+    @app.post("/api/keys/remove")
+    def api_remove_key(body: KeyActionBody) -> dict[str, Any]:
+        env_map = _effective_env(env_file)
+        keys = resolve_provider_keys(body.env_var, env_map)
+        if body.index > len(keys):
+            raise HTTPException(status_code=404, detail="Key index out of range.")
+        keys.pop(body.index - 1)
+        _rewrite_provider_pool_env(env_file, example_file, body.env_var, keys)
+        return _build_key_inventory(cfg_path, env_file)
+
+    @app.post("/api/keys/probe")
+    def api_probe_key(body: KeyProbeBody) -> dict[str, Any]:
+        env_map = _effective_env(env_file)
+        keys = resolve_provider_keys(body.env_var, env_map)
+        if body.index > len(keys):
+            raise HTTPException(status_code=404, detail="Key index out of range.")
+        result = probe_provider_key(
+            body.provider, keys[body.index - 1], key_index=body.index
+        )
+        return {"name": result.name, "status": result.status, "detail": result.detail}
+
+    @app.post("/api/keys/master/rotate")
+    def api_rotate_master_key() -> dict[str, Any]:
+        new_key = generate_master_key()
+        update_env_variables(
+            env_file, {"LITELLM_MASTER_KEY": new_key}, example_path=example_file
+        )
+        os.environ["LITELLM_MASTER_KEY"] = new_key
+        return _build_key_inventory(cfg_path, env_file)
+
+    @app.get("/api/presets")
+    def api_get_presets() -> dict[str, Any]:
+        config = read_config(cfg_path)
+        return {
+            "active": _active_preset_name(config),
+            "presets": [
+                {
+                    "name": p.name,
+                    "summary": p.summary,
+                    "summary_ar": p.summary_ar,
+                    "models": list(
+                        dict.fromkeys(
+                            str(d["model_name"])
+                            for d in p.config.get("model_list", [])
+                            if isinstance(d, dict)
+                        )
+                    ),
+                    "env_vars": sorted(collect_environment_references(p.config.get("model_list", []))),
+                }
+                for p in PRESETS.values()
+            ],
+        }
+
+    @app.post("/api/presets/apply")
+    def api_apply_preset(body: PresetApplyBody) -> dict[str, Any]:
+        if body.preset not in get_preset_names():
+            raise HTTPException(status_code=400, detail=f"Unknown preset: {body.preset}")
+        write_preset_config(body.preset, cfg_path)
+        gw_status = gateway.status()
+        if body.restart_if_running and gw_status["status"] in ("running", "starting"):
+            settings = _load_studio_settings(cfg_settings_path)
+            gw_status = gateway.restart(
+                host=settings.get("host"),
+                port=settings.get("port"),
+                allow_partial_providers=bool(settings.get("allow_partial_providers", True)),
+            )
+        return {"ok": True, "active": body.preset, "gateway": gw_status}
+
+    @app.get("/api/stats")
+    def api_get_stats(hours: int | None = None) -> dict[str, Any]:
+        return summarize_stats(stats_db_path, since_hours=hours)
+
+    @app.post("/api/stats/reset")
+    def api_reset_stats() -> dict[str, Any]:
+        reset_stats(stats_db_path)
+        return summarize_stats(stats_db_path)
+
+    @app.get("/api/doctor")
+    def api_doctor(offline: bool = True, allow_partial: bool = True) -> dict[str, Any]:
+        settings = _load_studio_settings(cfg_settings_path)
+        return run_diagnostics(
+            config_path=cfg_path,
+            env_path=env_file,
+            host=settings.get("host"),
+            port=settings.get("port"),
+            offline=offline,
+            allow_partial_providers=allow_partial,
+            project_root=project_root,
+        )
+
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        return _load_studio_settings(cfg_settings_path)
+
+    @app.put("/api/settings")
+    def api_put_settings(body: SettingsBody) -> dict[str, Any]:
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        if "port" in patch and not (1 <= int(patch["port"]) <= 65535):
+            raise HTTPException(status_code=400, detail="Port must be between 1 and 65535.")
+        saved = _save_studio_settings(cfg_settings_path, patch)
+        env_updates: dict[str, str | None] = {}
+        if "host" in patch:
+            env_updates["HOST"] = str(patch["host"])
+        if "port" in patch:
+            env_updates["PORT"] = str(patch["port"])
+        if env_updates:
+            update_env_variables(env_file, env_updates, example_path=example_file)
+        return saved
+
+    @app.get("/api/integrations")
+    def api_integrations() -> dict[str, Any]:
+        gw = gateway.status()
+        env_map = _effective_env(env_file)
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip() or "YOUR_LITELLM_MASTER_KEY"
+        base_url = gw["url"]
+        return {
+            "base_url": base_url,
+            "master_key_masked": mask_secret(master_key) if master_key != "YOUR_LITELLM_MASTER_KEY" else "",
+            "clients": [
+                {
+                    "id": "hermes",
+                    "name": "Hermes AI",
+                    "description": "Set OpenAI-compatible gateway URL, API key, and model name.",
+                    "config": {
+                        "Base URL": base_url,
+                        "API Key": master_key,
+                        "Model": "smart-core",
+                    },
+                },
+                {
+                    "id": "cline",
+                    "name": "Cline / Roo Code",
+                    "description": "VS Code extension OpenAI Compatible provider settings.",
+                    "config": {
+                        "API Provider": "OpenAI Compatible",
+                        "Base URL": base_url,
+                        "API Key": master_key,
+                        "Model ID": "smart-core",
+                    },
+                },
+                {
+                    "id": "continue",
+                    "name": "Continue.dev",
+                    "description": "Add to ~/.continue/config.yaml",
+                    "snippet": (
+                        "models:\n"
+                        "  - name: SmartCore Fast\n"
+                        "    provider: openai\n"
+                        "    model: smart-core\n"
+                        f"    apiBase: {base_url}\n"
+                        f"    apiKey: {master_key}\n"
+                    ),
+                },
+                {
+                    "id": "python",
+                    "name": "OpenAI Python SDK",
+                    "description": "Drop-in replacement using official OpenAI client.",
+                    "snippet": (
+                        "from openai import OpenAI\n\n"
+                        f"client = OpenAI(base_url={base_url!r}, api_key={master_key!r})\n"
+                        'resp = client.chat.completions.create(\n'
+                        '    model="smart-core",\n'
+                        '    messages=[{"role": "user", "content": "Hello!"}],\n'
+                        ")\n"
+                        "print(resp.choices[0].message.content)\n"
+                    ),
+                },
+                {
+                    "id": "curl",
+                    "name": "cURL",
+                    "description": "Quick terminal verification command.",
+                    "snippet": (
+                        f"curl {base_url}/chat/completions \\\n"
+                        f'  -H "Authorization: Bearer {master_key}" \\\n'
+                        '  -H "Content-Type: application/json" \\\n'
+                        '  -d \'{"model":"smart-core","messages":[{"role":"user","content":"Hello!"}]}\'\n'
+                    ),
+                },
+            ],
+        }
+
+    @app.get("/api/chats")
+    def api_list_chats() -> dict[str, Any]:
+        return {"conversations": chat_store.list_conversations()}
+
+    @app.post("/api/chats")
+    def api_create_chat(body: ChatCreateBody | None = None) -> dict[str, Any]:
+        payload = body or ChatCreateBody()
+        return chat_store.create_conversation(title=payload.title, model=payload.model)
+
+    @app.get("/api/chats/{conv_id}")
+    def api_get_chat(conv_id: str) -> dict[str, Any]:
+        conv = chat_store.get_conversation(conv_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return conv
+
+    @app.delete("/api/chats/{conv_id}")
+    def api_delete_chat(conv_id: str) -> dict[str, Any]:
+        if not chat_store.delete_conversation(conv_id):
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return {"ok": True}
+
+    @app.post("/api/chats/{conv_id}/messages")
+    async def api_send_message(conv_id: str, body: ChatMessageBody) -> Any:
+        conv = chat_store.get_conversation(conv_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        text = body.content.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Message content cannot be empty.")
+
+        # Auto-title new conversations from the first user prompt
+        if not conv["messages"] and conv["title"] in ("New Chat", "محادثة جديدة"):
+            auto_title = text[:48] + ("..." if len(text) > 48 else "")
+            chat_store.update_conversation(conv_id, title=auto_title, model=body.model)
+        else:
+            chat_store.update_conversation(conv_id, model=body.model)
+
+        user_msg = chat_store.add_message(
+            conv_id,
+            role="user",
+            content=text,
+            model_requested=body.model,
+        )
+        history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in conv["messages"]
+            if m["role"] in ("system", "user", "assistant")
+        ] + [{"role": "user", "content": text}]
+
+        env_map = _effective_env(env_file)
+        gw = gateway.status()
+        gateway_base = (
+            f"http://{gw['host']}:{gw['port']}"
+            if gw["status"] == "running"
+            else None
+        )
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+
+        if not body.stream:
+            final_event: dict[str, Any] | None = None
+            async for event in stream_chat_completion(
+                config_path=cfg_path,
+                environ=env_map,
+                messages=history,
+                requested_model=body.model,
+                gateway_url=gateway_base,
+                master_key=master_key,
+                preferred_provider=body.preferred_provider,
+                preferred_key_index=body.preferred_key_index,
+                temperature=body.temperature,
+                stats_logger=stats_logger,
+            ):
+                if event["type"] in ("done", "error"):
+                    final_event = event
+            if final_event is None or final_event["type"] == "error":
+                detail = (
+                    final_event["message"]
+                    if final_event
+                    else "Chat completion failed."
+                )
+                raise HTTPException(status_code=502, detail=detail)
+            assistant_msg = chat_store.add_message(
+                conv_id,
+                role="assistant",
+                content=final_event["content"],
+                model_requested=body.model,
+                model_used=final_event["model_used"],
+                provider=final_event["provider"],
+                key_label=final_event["key_label"],
+                is_fallback=bool(final_event["is_fallback"]),
+                latency_ms=float(final_event["latency_ms"]),
+                total_tokens=int(final_event["total_tokens"]),
+            )
+            return {"user_message": user_msg, "assistant_message": assistant_msg}
+
+        async def sse_events():
+            yield f"data: {json.dumps({'type': 'user_message', 'message': user_msg})}\n\n"
+            async for event in stream_chat_completion(
+                config_path=cfg_path,
+                environ=env_map,
+                messages=history,
+                requested_model=body.model,
+                gateway_url=gateway_base,
+                master_key=master_key,
+                preferred_provider=body.preferred_provider,
+                preferred_key_index=body.preferred_key_index,
+                temperature=body.temperature,
+                stats_logger=stats_logger,
+            ):
+                if event["type"] == "done":
+                    saved = chat_store.add_message(
+                        conv_id,
+                        role="assistant",
+                        content=event["content"],
+                        model_requested=body.model,
+                        model_used=event["model_used"],
+                        provider=event["provider"],
+                        key_label=event["key_label"],
+                        is_fallback=bool(event["is_fallback"]),
+                        latency_ms=float(event["latency_ms"]),
+                        total_tokens=int(event["total_tokens"]),
+                    )
+                    yield f"data: {json.dumps({'type': 'done', 'message': saved})}\n\n"
+                else:
+                    yield f"data: {json.dumps(event)}\n\n"
+
+        return StreamingResponse(sse_events(), media_type="text/event-stream")
+
+    if ui_dist_dir.is_dir():
+        assets_dir = ui_dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/")
+        def serve_index() -> FileResponse:
+            return FileResponse(ui_dist_dir / "index.html")
+
+    return app
+
+
+def create_gateway_app(
+    *,
+    project_root: Path = PROJECT_ROOT,
+    config_path: Path | None = None,
+    env_path: Path | None = None,
+    stats_db_path: Path | None = None,
+) -> Any:
+    """Create a lightweight built-in OpenAI-compatible gateway app when LiteLLM CLI is absent."""
+    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    cfg_path = config_path or (project_root / "config.yaml")
+    env_file = env_path or (project_root / ".env")
+    stats_logger = SmartCoreMetricsLogger(db_path=stats_db_path)
+
+    gw_app = FastAPI(title="SmartCore Built-in OpenAI Gateway", version="2.0.0")
+
+    def _require_master_key(authorization: str | None) -> dict[str, str]:
+        env_map = _effective_env(env_file)
+        master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
+        token = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if not master_key or token != master_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing master key.")
+        return env_map
+
+    @gw_app.get("/health/liveliness")
+    def liveliness() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @gw_app.get("/v1/models")
+    def list_models(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_master_key(authorization)
+        config = read_config(cfg_path)
+        seen: list[str] = []
+        for dep in config.get("model_list", []):
+            if isinstance(dep, dict) and dep.get("model_name"):
+                name = str(dep["model_name"])
+                if name not in seen:
+                    seen.append(name)
+        return {
+            "object": "list",
+            "data": [{"id": m, "object": "model", "owned_by": "smartcore"} for m in seen],
+        }
+
+    @gw_app.post("/v1/chat/completions")
+    async def chat_completions(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Any:
+        env_map = _require_master_key(authorization)
+        body = await request.json()
+        model = str(body.get("model") or "smart-core")
+        messages = body.get("messages") or []
+        temperature = float(body.get("temperature", 0.7))
+        stream = bool(body.get("stream", False))
+
+        if stream:
+            async def sse_proxy():
+                async for event in stream_chat_completion(
+                    config_path=cfg_path,
+                    environ=env_map,
+                    messages=messages,
+                    requested_model=model,
+                    temperature=temperature,
+                    stats_logger=stats_logger,
+                ):
+                    if event["type"] == "delta":
+                        chunk = {
+                            "id": "chatcmpl-smartcore",
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [
+                                {"index": 0, "delta": {"content": event["content"]}, "finish_reason": None}
+                            ],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    elif event["type"] == "done":
+                        end_chunk = {
+                            "id": "chatcmpl-smartcore",
+                            "object": "chat.completion.chunk",
+                            "model": event["model_used"],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        }
+                        yield f"data: {json.dumps(end_chunk)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    elif event["type"] == "error":
+                        yield f"data: {json.dumps({'error': {'message': event['message']}})}\n\n"
+
+            return StreamingResponse(sse_proxy(), media_type="text/event-stream")
+
+        final_event: dict[str, Any] | None = None
+        async for event in stream_chat_completion(
+            config_path=cfg_path,
+            environ=env_map,
+            messages=messages,
+            requested_model=model,
+            temperature=temperature,
+            stats_logger=stats_logger,
+        ):
+            if event["type"] in ("done", "error"):
+                final_event = event
+
+        if final_event is None or final_event["type"] == "error":
+            msg = final_event["message"] if final_event else "Upstream providers failed."
+            return JSONResponse(status_code=502, content={"error": {"message": msg}})
+
+        return {
+            "id": "chatcmpl-smartcore",
+            "object": "chat.completion",
+            "model": final_event["model_used"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": final_event["content"]},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"total_tokens": final_event["total_tokens"]},
+        }
+
+    return gw_app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("studio", "gateway"), default="studio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=4010)
+    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config.yaml")
+    parser.add_argument("--env-file", type=Path, default=PROJECT_ROOT / ".env")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=PROJECT_ROOT,
+        help="Writable workspace directory for .env, config.yaml, and .smartcore/ state.",
+    )
+    parser.add_argument(
+        "--dist-dir",
+        type=Path,
+        default=DEFAULT_DIST_DIR,
+        help="Built frontend dist directory to serve.",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the SmartCore Studio web UI in the default browser after start.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    import uvicorn
+    import webbrowser
+
+    args = build_parser().parse_args(argv)
+    os.environ["SMARTCORE_DATA_DIR"] = str(args.data_dir)
+    load_env_file(args.env_file)
+    state_dir = args.data_dir / ".smartcore"
+    if args.mode == "gateway":
+        app = create_gateway_app(
+            project_root=args.data_dir,
+            config_path=args.config,
+            env_path=args.env_file,
+            stats_db_path=state_dir / "stats.db",
+        )
+    else:
+        app = create_app(
+            project_root=args.data_dir,
+            config_path=args.config,
+            env_path=args.env_file,
+            chat_db_path=state_dir / "chat.db",
+            stats_db_path=state_dir / "stats.db",
+            settings_path=state_dir / "settings.json",
+            dist_dir=args.dist_dir,
+        )
+        if args.open:
+            threading.Timer(
+                1.2, lambda: webbrowser.open(f"http://{args.host}:{args.port}")
+            ).start()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

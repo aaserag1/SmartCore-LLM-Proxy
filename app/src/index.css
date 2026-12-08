@@ -1,0 +1,17 @@
+@import "tailwindcss";
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #334155 transparent;
+  }
+
+  body {
+    font-family: "Inter", "Segoe UI", "Tahoma", system-ui, -apple-system, sans-serif;
+  }
+
+  code,
+  pre {
+    font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+  }
+}

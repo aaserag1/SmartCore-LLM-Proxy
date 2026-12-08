@@ -31,7 +31,12 @@ from stats import format_stats_report, reset_stats, summarize_stats  # noqa: E40
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RUNTIME_CONFIG_PATH = PROJECT_ROOT / ".smartcore" / "runtime_config.yaml"
+
+
+def get_runtime_config_path() -> Path:
+    data_dir = os.environ.get("SMARTCORE_DATA_DIR", "").strip()
+    base = Path(data_dir) if data_dir else PROJECT_ROOT
+    return base / ".smartcore" / "runtime_config.yaml"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -225,8 +230,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    RUNTIME_CONFIG_PATH.write_text(
+    runtime_config_path = get_runtime_config_path()
+    runtime_config_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime_config_path.write_text(
         yaml.safe_dump(runtime_config, sort_keys=False, allow_unicode=False),
         encoding="utf-8",
     )
@@ -246,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     command = [
         litellm_executable,
         "--config",
-        str(RUNTIME_CONFIG_PATH.resolve()),
+        str(runtime_config_path.resolve()),
         "--host",
         host,
         "--port",

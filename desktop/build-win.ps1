@@ -1,0 +1,65 @@
+$ErrorActionPreference = "Stop"
+$desktopDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $desktopDir
+
+Push-Location $repoRoot
+try {
+    Write-Host "=== 1. Building React UI (app/dist) ==="
+    Push-Location (Join-Path $repoRoot "app")
+    npm run build
+    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
+    Pop-Location
+
+    $venvPy = Join-Path $repoRoot ".venv\Scripts\python.exe"
+    if (-not (Test-Path $venvPy)) { $venvPy = "python" }
+
+    $outBackendDir = Join-Path $desktopDir "resources\backend"
+    New-Item -ItemType Directory -Force -Path $outBackendDir | Out-Null
+
+    Write-Host "=== 2. Building standalone smartcore-backend.exe ==="
+    & $venvPy -m PyInstaller `
+        --noconfirm `
+        --clean `
+        --onedir `
+        --console `
+        --name smartcore-backend `
+        --distpath $outBackendDir `
+        --workpath (Join-Path $repoRoot "build\pyinstaller") `
+        --specpath (Join-Path $repoRoot "build") `
+        --paths (Join-Path $repoRoot "scripts") `
+        --hidden-import chat_engine `
+        --hidden-import check_config `
+        --hidden-import doctor `
+        --hidden-import metrics_callback `
+        --hidden-import presets `
+        --hidden-import stats `
+        --hidden-import start_proxy `
+        --hidden-import uvicorn.logging `
+        --hidden-import uvicorn.loops.auto `
+        --hidden-import uvicorn.protocols.http.auto `
+        --hidden-import uvicorn.lifespan.on `
+        --exclude-module litellm `
+        --exclude-module polars `
+        --exclude-module boto3 `
+        --exclude-module botocore `
+        --exclude-module azure `
+        --exclude-module numpy `
+        --exclude-module openai `
+        --exclude-module tiktoken `
+        --exclude-module tokenizers `
+        (Join-Path $repoRoot "scripts\studio_api.py")
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+
+    Write-Host "=== 3. Packaging Windows NSIS Installer & Portable .exe ==="
+    Push-Location $desktopDir
+    $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+    npm run dist:win
+    if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
+    Pop-Location
+
+    Write-Host "=== Done! Artifacts in desktop\release ==="
+    Get-ChildItem -Path (Join-Path $desktopDir "release") -Filter "*.exe" | Select-Object Name, Length
+}
+finally {
+    Pop-Location
+}

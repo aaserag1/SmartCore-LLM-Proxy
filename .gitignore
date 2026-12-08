@@ -8,6 +8,15 @@
 # SmartCore runtime state (generated configs and local usage metrics)
 .smartcore/
 
+# Frontend & Desktop builds
+node_modules/
+app/dist/
+desktop/dist/
+desktop/release/
+desktop/resources/
+*.spec
+build/
+
 # Python
 .venv/
 venv/

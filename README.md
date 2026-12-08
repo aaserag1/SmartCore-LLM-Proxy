@@ -119,6 +119,31 @@ Platform shortcuts are also available:
 
 The default endpoint is `http://127.0.0.1:4000/v1`.
 
+### SmartCore Studio (Desktop App & Dashboard)
+
+SmartCore Studio adds a full bilingual (Arabic RTL / English LTR) dashboard, Key Vault, built-in multi-model chat with live provider/key switching, client integrations, and local diagnostics:
+
+```bash
+# 1. Build the React UI
+cd app
+npm install
+npm run build
+
+# 2A. Run in your browser via the Studio backend
+cd ..
+python scripts/studio_api.py --open
+
+# 2B. Or launch the Electron Desktop App (with system tray)
+cd desktop
+npm install
+npm start
+
+# 3. Build a standalone Windows installer (.exe) and portable binary
+.\desktop\build-win.ps1
+```
+
+Phase 1 ships the Dashboard, Key Vault, Multi-Model Chat, and Integrations. Phase 2 modules (Playwright Browser Automation, BYOK Image Studio, and Video Generation) are tracked on the Studio Settings & Modules panel.
+
 ### 4. Routing presets & multi-key pooling
 
 Inspect or switch built-in presets at any time:

@@ -28,6 +28,13 @@ class RepositoryTests(unittest.TestCase):
             "scripts/presets.py",
             "scripts/stats.py",
             "scripts/metrics_callback.py",
+            "scripts/chat_engine.py",
+            "scripts/studio_api.py",
+            "app/package.json",
+            "desktop/package.json",
+            "desktop/main.js",
+            "desktop/preload.js",
+            "desktop/build-win.ps1",
             ".github/pull_request_template.md",
             ".github/ISSUE_TEMPLATE/bug_report.yml",
             ".github/ISSUE_TEMPLATE/feature_request.yml",
@@ -56,6 +63,7 @@ class RepositoryTests(unittest.TestCase):
             if ".git" not in path.parts
             and ".venv" not in path.parts
             and ".smartcore" not in path.parts
+            and "node_modules" not in path.parts
         ]
         self.assertTrue(yaml_files)
         for path in yaml_files:

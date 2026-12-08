@@ -19,7 +19,17 @@ except ImportError:  # pragma: no cover - fallback when litellm is not installed
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_STATS_DB = PROJECT_ROOT / ".smartcore" / "stats.db"
+
+
+def get_stats_db_path() -> Path:
+    """Resolve the local SQLite metrics database path."""
+    override = os.environ.get("SMARTCORE_STATS_DB", "").strip()
+    if override:
+        return Path(override)
+    data_dir = os.environ.get("SMARTCORE_DATA_DIR", "").strip()
+    base = Path(data_dir) if data_dir else PROJECT_ROOT
+    return base / ".smartcore" / "stats.db"
+
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS request_events (
@@ -41,12 +51,6 @@ CREATE INDEX IF NOT EXISTS idx_request_events_timestamp
 CREATE INDEX IF NOT EXISTS idx_request_events_provider
     ON request_events(provider);
 """
-
-
-def get_stats_db_path() -> Path:
-    """Resolve the local SQLite metrics database path."""
-    override = os.environ.get("SMARTCORE_STATS_DB", "").strip()
-    return Path(override) if override else DEFAULT_STATS_DB
 
 
 def init_stats_db(db_path: Path | None = None) -> Path:
