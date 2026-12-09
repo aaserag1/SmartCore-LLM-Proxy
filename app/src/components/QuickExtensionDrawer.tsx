@@ -115,6 +115,9 @@ export function QuickExtensionDrawer({
           if (ev.type === "delta" && typeof ev.content === "string") {
             acc += ev.content;
             setAnswer(acc);
+          } else if (ev.type === "replace" && typeof ev.content === "string") {
+            acc = ev.content;
+            setAnswer(acc);
           } else if (ev.type === "done" && typeof ev.content === "string") {
             setAnswer(ev.content);
           } else if (ev.type === "error" && typeof ev.message === "string") {

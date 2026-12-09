@@ -601,7 +601,7 @@ class BrowserSessionManager:
                 latest = ""
                 if len(responses) > baseline_count:
                     latest = responses[-1]
-                elif responses and responses[-1] != baseline_last:
+                elif baseline_count == 0 and responses and responses[-1] != baseline_last:
                     latest = responses[-1]
 
                 if latest and latest != emitted:
@@ -615,7 +615,7 @@ class BrowserSessionManager:
                         yield {"type": "delta", "content": delta}
                 elif emitted and not snap.get("generating"):
                     stable_ticks += 1
-                    if stable_ticks >= 5:
+                    if stable_ticks >= 6:
                         yield {"type": "done", "content": emitted}
                         return
 

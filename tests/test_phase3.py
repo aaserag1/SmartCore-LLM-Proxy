@@ -374,6 +374,11 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                                         }
                                     )
                                     continue
+                                if mode_holder["mode"] == "replace":
+                                    ws.send_json({"type": "prompt_delta", "request_id": rid, "content": "JSON\nDraft "})
+                                    ws.send_json({"type": "prompt_replace", "request_id": rid, "content": "Clean Replace Answer"})
+                                    ws.send_json({"type": "prompt_done", "request_id": rid, "content": "Clean Replace Answer"})
+                                    continue
                                 ws.send_json({"type": "prompt_delta", "request_id": rid, "content": "DeepSeek "})
                                 ws.send_json({"type": "prompt_delta", "request_id": rid, "content": "Web Answer"})
                                 ws.send_json({"type": "prompt_done", "request_id": rid, "content": "DeepSeek Web Answer"})
@@ -451,6 +456,29 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                         last_hit = webhook_hits[-1]
                         self.assertEqual(last_hit["body"]["event"], "chat.completed")
                         self.assertTrue(str(last_hit["sig"]).startswith("sha256="))
+
+                        # 4b) Verify prompt_replace cleans up final reply & OpenAI SSE stream
+                        mode_holder["mode"] = "replace"
+                        rep_res = client.post(
+                            f"/api/chats/{chat['id']}/messages",
+                            json={"content": "Test replace", "model": "bridge/auto", "stream": False},
+                        )
+                        self.assertEqual(rep_res.status_code, 200, rep_res.text)
+                        self.assertEqual(
+                            rep_res.json()["assistant_message"]["content"],
+                            "Clean Replace Answer",
+                        )
+                        sse_res = client.post(
+                            "/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {master_val}"},
+                            json={
+                                "model": "bridge/auto",
+                                "messages": [{"role": "user", "content": "Stream replace"}],
+                                "stream": True,
+                            },
+                        )
+                        self.assertEqual(sse_res.status_code, 200, sse_res.text)
+                        self.assertIn("Clean Replace Answer", sse_res.text)
 
                         # 5) Human-gate pauses cleanly and reports 502 without bypassing
                         mode_holder["mode"] = "human_gate"

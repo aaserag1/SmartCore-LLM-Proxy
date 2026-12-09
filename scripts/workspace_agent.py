@@ -523,20 +523,24 @@ class WorkspaceManager:
 
 def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
     cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    candidate = fence_match.group(1) if fence_match else ""
-    if not candidate:
-        brace_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if brace_match:
-            candidate = brace_match.group(0)
-    if candidate:
+    decoder = json.JSONDecoder()
+    idx = 0
+    best_dict: dict[str, Any] | None = None
+    while True:
+        start = cleaned.find("{", idx)
+        if start == -1:
+            break
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict) and ("tool" in parsed or "answer" in parsed):
-                return parsed
+            obj, end_idx = decoder.raw_decode(cleaned, start)
+            if isinstance(obj, dict) and ("tool" in obj or "answer" in obj):
+                best_dict = obj
+                if str(obj.get("tool", "")).lower() != "done":
+                    return obj
+                return obj
+            idx = end_idx
         except json.JSONDecodeError:
-            pass
-    return {"tool": "done", "answer": raw_text.strip()}
+            idx = start + 1
+    return best_dict or {"tool": "done", "answer": raw_text.strip()}
 
 
 def _extract_mentioned_files(root: Path, prompt_text: str) -> list[dict[str, Any]]:
@@ -689,7 +693,9 @@ async def run_workspace_chat_turn(
             s_line = int(decision.get("start_line") or 1)
             e_line = int(decision.get("end_line") or 180)
             try:
-                res = read_workspace_file(workspace_root, rel, start_line=s_line, end_line=e_line)
+                res = read_workspace_file(
+                    workspace_root, rel, start_line=s_line, end_line=e_line, max_chars=9000
+                )
                 summary = f"Read `{res['path']}` (L{res['start_line']}-L{res['end_line']})"
                 obs_json = json.dumps(res, ensure_ascii=False)
             except Exception as exc:

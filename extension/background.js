@@ -261,6 +261,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (
     message.type === "prompt_delta" ||
+    message.type === "prompt_replace" ||
     message.type === "prompt_done" ||
     message.type === "prompt_needs_human" ||
     message.type === "prompt_error"

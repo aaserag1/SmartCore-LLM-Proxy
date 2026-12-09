@@ -67,6 +67,13 @@
     return null;
   }
 
+  function cleanResponseText(raw) {
+    return (raw || "")
+      .replace(/^(?:json|javascript|python|bash|plaintext)\s*\n(?=\{)/gim, "")
+      .replace(/\nCopy code\s*\n/gi, "\n")
+      .trim();
+  }
+
   function readResponses(selectors) {
     for (const sel of selectors || []) {
       try {
@@ -74,8 +81,8 @@
         const texts = nodes
           .map((el) => {
             const direct = (el.innerText || el.textContent || "").trim();
-            if (direct) return direct;
-            return el.shadowRoot ? (el.shadowRoot.textContent || "").trim() : "";
+            if (direct) return cleanResponseText(direct);
+            return el.shadowRoot ? cleanResponseText(el.shadowRoot.textContent || "") : "";
           })
           .filter(Boolean);
         if (texts.length > 0) return texts;
@@ -202,17 +209,26 @@
       let latest = "";
       if (responses.length > baselineCount) {
         latest = responses[responses.length - 1];
-      } else if (responses.length > 0 && responses[responses.length - 1] !== baselineLast) {
+      } else if (
+        (baselineCount === 0 || adapter?.single_container) &&
+        responses.length > 0 &&
+        responses[responses.length - 1] !== baselineLast
+      ) {
         latest = responses[responses.length - 1];
       }
 
       const generating = Boolean(queryFirstVisible(adapter?.stop_selectors || []));
       if (latest && latest !== emitted) {
-        const delta = latest.startsWith(emitted) ? latest.slice(emitted.length) : latest;
-        emitted = latest;
         stableTicks = 0;
-        if (delta) {
-          send({ type: "prompt_delta", content: delta });
+        if (!emitted || latest.startsWith(emitted)) {
+          const delta = latest.slice(emitted.length);
+          emitted = latest;
+          if (delta) {
+            send({ type: "prompt_delta", content: delta });
+          }
+        } else {
+          emitted = latest;
+          send({ type: "prompt_replace", content: latest });
         }
       } else if (emitted && !generating) {
         stableTicks += 1;

@@ -1747,8 +1747,33 @@ async def _openai_completions_response(
 
     if stream:
         async def sse_proxy():
+            emitted_text = ""
             async for event in event_stream:
-                if event["type"] == "delta":
+                etype = event["type"]
+                if etype in ("delta", "replace"):
+                    if etype == "delta":
+                        delta_piece = str(event.get("content") or "")
+                    else:
+                        replaced = str(event.get("content") or "")
+                        if not replaced:
+                            delta_piece = ""
+                        elif not emitted_text:
+                            delta_piece = replaced
+                        elif replaced.startswith(emitted_text):
+                            delta_piece = replaced[len(emitted_text) :]
+                        elif replaced in emitted_text:
+                            delta_piece = ""
+                        else:
+                            overlap = 0
+                            max_k = min(len(emitted_text), len(replaced))
+                            for k in range(max_k, 0, -1):
+                                if emitted_text.endswith(replaced[:k]):
+                                    overlap = k
+                                    break
+                            delta_piece = replaced[overlap:] if overlap > 0 else replaced
+                    if not delta_piece:
+                        continue
+                    emitted_text += delta_piece
                     chunk = {
                         "id": "chatcmpl-smartcore",
                         "object": "chat.completion.chunk",
@@ -1756,13 +1781,13 @@ async def _openai_completions_response(
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {"content": event["content"]},
+                                "delta": {"content": delta_piece},
                                 "finish_reason": None,
                             }
                         ],
                     }
                     yield f"data: {json.dumps(chunk)}\n\n"
-                elif event["type"] == "done":
+                elif etype == "done":
                     end_chunk = {
                         "id": "chatcmpl-smartcore",
                         "object": "chat.completion.chunk",
@@ -1771,7 +1796,7 @@ async def _openai_completions_response(
                     }
                     yield f"data: {json.dumps(end_chunk)}\n\n"
                     yield "data: [DONE]\n\n"
-                elif event["type"] == "error":
+                elif etype == "error":
                     yield f"data: {json.dumps({'error': {'message': event['message']}})}\n\n"
 
         return StreamingResponse(sse_proxy(), media_type="text/event-stream")

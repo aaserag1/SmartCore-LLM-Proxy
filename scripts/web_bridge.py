@@ -78,11 +78,12 @@ DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
             "button[mattooltip*='Send' i]",
         ],
         "response_selectors": [
-            "model-response .model-response-text",
+            "model-response message-content .markdown",
             "model-response message-content",
             "[id^='model-response-message-content']",
             "response-container message-content",
             ".markdown-main-panel",
+            "model-response .model-response-text",
             "message-content .markdown",
             "message-content",
         ],
@@ -669,7 +670,7 @@ class WebBridgeManager:
                     self._tabs[tab.target_id] = tab
             return
 
-        if msg_type in ("prompt_delta", "prompt_done", "prompt_needs_human", "prompt_error"):
+        if msg_type in ("prompt_delta", "prompt_replace", "prompt_done", "prompt_needs_human", "prompt_error"):
             request_id = str(payload.get("request_id") or "").strip()
             queue = self._pending.get(request_id)
             if queue is not None:
@@ -929,12 +930,22 @@ class WebBridgeManager:
                                 accumulated += piece
                                 deadline = max(deadline, time.monotonic() + 30.0)
                                 yield {"type": "delta", "content": piece}
+                        elif mtype == "prompt_replace":
+                            replaced = str(msg.get("content") or "")
+                            if replaced:
+                                accumulated = replaced
+                                deadline = max(deadline, time.monotonic() + 30.0)
+                                yield {"type": "replace", "content": accumulated}
                         elif mtype == "prompt_done":
                             final_text = str(msg.get("content") or accumulated)
-                            if len(final_text) > len(accumulated):
-                                extra = final_text[len(accumulated) :]
-                                accumulated = final_text
-                                yield {"type": "delta", "content": extra}
+                            if final_text != accumulated:
+                                if len(final_text) > len(accumulated) and final_text.startswith(accumulated):
+                                    extra = final_text[len(accumulated) :]
+                                    accumulated = final_text
+                                    yield {"type": "delta", "content": extra}
+                                else:
+                                    accumulated = final_text
+                                    yield {"type": "replace", "content": accumulated}
                             latency_ms = (time.perf_counter() - t0) * 1000.0
                             self._last_sent_at[target_id] = time.monotonic()
                             if tab_state:

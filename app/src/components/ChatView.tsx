@@ -300,6 +300,9 @@ export function ChatView({
           } else if (ev.type === "delta" && typeof ev.content === "string") {
             accumulated += ev.content;
             setStreamingText(accumulated);
+          } else if (ev.type === "replace" && typeof ev.content === "string") {
+            accumulated = ev.content;
+            setStreamingText(accumulated);
           } else if (ev.type === "error" && typeof ev.message === "string") {
             setError(ev.message);
           }

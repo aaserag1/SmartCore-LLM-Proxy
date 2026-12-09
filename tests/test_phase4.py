@@ -21,6 +21,7 @@ from chat_engine import ChatStore  # noqa: E402
 import studio_api  # noqa: E402
 from workspace_agent import (  # noqa: E402
     WorkspaceManager,
+    _parse_workspace_tool_json,
     list_workspace_tree,
     read_workspace_file,
     resolve_workspace_path,
@@ -116,6 +117,26 @@ class WorkspaceSandboxUnitTests(unittest.TestCase):
             detail = store.get_conversation(conv["id"])
             assert detail is not None
             self.assertEqual(detail["messages"][0]["meta"]["tool_trace"][0]["tool"], "read_file")
+
+    def test_parse_workspace_tool_json_handles_gemini_chrome_and_multiple_objects(self) -> None:
+        noisy = (
+            "JSON\n"
+            '{"tool":"read_file","path":"bridge_content.js","start_line":1,"end_line":160}\n'
+            "تحب نراجع كمان background.js؟ نعم\n"
+            'JSON{"tool":"done","answer":"لا يا عادل لسه موصلش"}'
+        )
+        parsed = _parse_workspace_tool_json(noisy)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["tool"], "read_file")
+        self.assertEqual(parsed["path"], "bridge_content.js")
+
+        done_with_prefix = 'JSON\n{"tool":"done","answer":"تمت قراءة الملف بنجاح."}'
+        parsed_done = _parse_workspace_tool_json(done_with_prefix)
+        self.assertIsNotNone(parsed_done)
+        assert parsed_done is not None
+        self.assertEqual(parsed_done["tool"], "done")
+        self.assertEqual(parsed_done["answer"], "تمت قراءة الملف بنجاح.")
 
 
 class StudioApiWorkspaceAndExtensionZipTests(unittest.TestCase):
