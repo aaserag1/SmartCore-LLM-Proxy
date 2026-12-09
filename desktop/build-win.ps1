@@ -71,6 +71,11 @@ try {
         Remove-Item -Recurse -Force $releaseDir
     }
     Push-Location $desktopDir
+    if (-not (Test-Path (Join-Path $desktopDir "node_modules"))) {
+        Write-Host "Installing Electron packaging dependencies (desktop/node_modules)..."
+        npm install
+        if ($LASTEXITCODE -ne 0) { throw "desktop npm install failed" }
+    }
     $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
     npm run dist:win
     if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
