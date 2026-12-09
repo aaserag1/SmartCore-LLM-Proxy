@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS messages (
     is_fallback INTEGER NOT NULL DEFAULT 0,
     latency_ms REAL NOT NULL DEFAULT 0.0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
@@ -93,6 +94,14 @@ class ChatStore:
             with conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript(_CHAT_SCHEMA_SQL)
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+                }
+                if "meta_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'"
+                    )
 
     def list_conversations(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
@@ -144,7 +153,7 @@ class ChatStore:
                 """
                 SELECT id, conversation_id, role, content, model_requested,
                        model_used, provider, key_label, is_fallback,
-                       latency_ms, total_tokens, created_at
+                       latency_ms, total_tokens, meta_json, created_at
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY created_at ASC, rowid ASC
@@ -152,7 +161,16 @@ class ChatStore:
                 (conv_id,),
             ).fetchall()
         result = dict(conv)
-        result["messages"] = [dict(row) for row in messages]
+        parsed_msgs: list[dict[str, Any]] = []
+        for row in messages:
+            item = dict(row)
+            raw_meta = item.pop("meta_json", "{}") or "{}"
+            try:
+                item["meta"] = json.loads(raw_meta)
+            except json.JSONDecodeError:
+                item["meta"] = {}
+            parsed_msgs.append(item)
+        result["messages"] = parsed_msgs
         return result
 
     def update_conversation(
@@ -200,9 +218,12 @@ class ChatStore:
         is_fallback: bool = False,
         latency_ms: float = 0.0,
         total_tokens: int = 0,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc).isoformat()
         msg_id = uuid.uuid4().hex[:14]
+        meta_obj = meta if isinstance(meta, dict) else {}
+        meta_raw = json.dumps(meta_obj, ensure_ascii=False)
         with closing(self._connect()) as conn:
             with conn:
                 conn.execute(
@@ -210,8 +231,8 @@ class ChatStore:
                     INSERT INTO messages (
                         id, conversation_id, role, content, model_requested,
                         model_used, provider, key_label, is_fallback,
-                        latency_ms, total_tokens, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        latency_ms, total_tokens, meta_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         msg_id,
@@ -225,6 +246,7 @@ class ChatStore:
                         int(bool(is_fallback)),
                         round(latency_ms, 1),
                         int(total_tokens),
+                        meta_raw,
                         now,
                     ),
                 )
@@ -244,6 +266,7 @@ class ChatStore:
             "is_fallback": int(bool(is_fallback)),
             "latency_ms": round(latency_ms, 1),
             "total_tokens": int(total_tokens),
+            "meta": meta_obj,
             "created_at": now,
         }
 

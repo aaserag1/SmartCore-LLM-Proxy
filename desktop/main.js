@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, nativeImage, shell } = require("electron");
+const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } = require("electron");
 const { spawn, execFileSync } = require("child_process");
 const fs = require("fs");
 const http = require("http");
@@ -284,6 +284,22 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  ipcMain.handle("smartcore:select-folder", async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ["openDirectory"],
+      title: "Select Project or Workspace Folder",
+    });
+    if (result.canceled || !result.filePaths.length) return null;
+    return result.filePaths[0];
+  });
+
+  ipcMain.handle("smartcore:open-extension-folder", async () => {
+    const paths = resolvePaths();
+    if (!fs.existsSync(paths.extensionDir)) return null;
+    await shell.openPath(paths.extensionDir);
+    return paths.extensionDir;
+  });
+
   try {
     await startBackend();
     createTray();

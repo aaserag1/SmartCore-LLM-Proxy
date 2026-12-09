@@ -32,6 +32,7 @@ class RepositoryTests(unittest.TestCase):
             "scripts/browser_agent.py",
             "scripts/media_studio.py",
             "scripts/web_bridge.py",
+            "scripts/workspace_agent.py",
             "scripts/studio_api.py",
             "extension/manifest.json",
             "extension/background.js",

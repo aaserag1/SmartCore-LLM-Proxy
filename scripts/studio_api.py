@@ -8,6 +8,7 @@ import asyncio
 import atexit
 from collections import deque
 from contextlib import asynccontextmanager
+import io
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import time
 from typing import Any
 import urllib.request
 import uuid
+import zipfile
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -31,7 +33,15 @@ from browser_agent import (  # noqa: E402
     get_browser_profile_dir,
     run_ai_browser_task,
 )
-from web_bridge import WebBridgeManager, get_bridge_config_path  # noqa: E402
+from web_bridge import WebBridgeManager, get_bridge_config_path, get_extension_dir  # noqa: E402
+from workspace_agent import (  # noqa: E402
+    WorkspaceManager,
+    get_workspace_state_path,
+    list_workspace_tree,
+    read_workspace_file,
+    run_workspace_chat_turn,
+    validate_workspace_root,
+)
 from chat_engine import ChatStore, stream_chat_completion  # noqa: E402
 from check_config import (  # noqa: E402
     collect_environment_references,
@@ -128,6 +138,8 @@ class ChatMessageBody(BaseModel):
     temperature: float = 0.7
     stream: bool = True
     use_browser: bool = False
+    workspace_root: str | None = None
+    allow_workspace_mutations: bool = True
 
 
 class BrowserNavigateBody(BaseModel):
@@ -213,6 +225,10 @@ class BridgeCompanionBody(BaseModel):
     conversation_id: str | None = None
     save_to_chat: bool = True
     stream: bool = True
+
+
+class WorkspaceOpenBody(BaseModel):
+    path: str
 
 
 def _effective_env(env_path: Path) -> dict[str, str]:
@@ -561,12 +577,13 @@ def create_app(
     media_db_path: Path | None = None,
     settings_path: Path | None = None,
     bridge_config_path: Path | None = None,
+    workspace_state_path: Path | None = None,
     dist_dir: Path | None = None,
 ) -> Any:
     """Create the FastAPI application for SmartCore Studio."""
     from fastapi import FastAPI, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+    from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
     from fastapi.staticfiles import StaticFiles
 
     cfg_path = config_path or (project_root / "config.yaml")
@@ -587,6 +604,9 @@ def create_app(
         browser_manager=browser_manager,
         config_path=bridge_config_path or get_bridge_config_path(project_root),
         project_root=project_root,
+    )
+    workspace_manager = WorkspaceManager(
+        state_path=workspace_state_path or get_workspace_state_path(project_root)
     )
     background_tasks: set[asyncio.Task[Any]] = set()
     gateway = GatewayProcessManager(
@@ -727,11 +747,12 @@ def create_app(
     @app.get("/api/capabilities")
     def api_capabilities() -> dict[str, Any]:
         return {
-            "phase": 3,
+            "phase": 4,
             "modules": [
                 {"id": "gateway", "name": "LiteLLM OpenAI Gateway", "status": "ready"},
                 {"id": "multi_key", "name": "Multi-Key Pool & Auto Fallback", "status": "ready"},
                 {"id": "chat", "name": "Built-in Multi-Model Chat", "status": "ready"},
+                {"id": "workspace_agent", "name": "Local Workspace Folder & Approval Agent", "status": "ready"},
                 {"id": "integrations", "name": "IDE & Client Integrations", "status": "ready"},
                 {"id": "browser_agent", "name": "Browser Automation (Playwright)", "status": "ready"},
                 {"id": "web_bridge", "name": "Web Chat Bridge & Extension", "status": "ready"},
@@ -1155,6 +1176,33 @@ def create_app(
                     yield {"type": "error", "message": str(exc)}
                 return
 
+            if body.workspace_root and body.workspace_root.strip():
+                try:
+                    ws_root = validate_workspace_root(body.workspace_root)
+                except ValueError as exc:
+                    yield {"type": "error", "message": str(exc)}
+                    return
+
+                async for event in run_workspace_chat_turn(
+                    workspace_manager=workspace_manager,
+                    workspace_root=ws_root,
+                    conversation_id=conv_id,
+                    history=history,
+                    allow_mutations=bool(body.allow_workspace_mutations),
+                    llm_runner=lambda step_msgs: _route_chat_turn(
+                        requested_model=body.model,
+                        messages=step_msgs,
+                        env_map=env_map,
+                        gateway_base=gateway_base,
+                        master_key=master_key,
+                        preferred_provider=body.preferred_provider,
+                        preferred_key_index=body.preferred_key_index,
+                        temperature=0.2,
+                    ),
+                ):
+                    yield event
+                return
+
             async for event in _route_chat_turn(
                 requested_model=body.model,
                 messages=history,
@@ -1190,6 +1238,7 @@ def create_app(
                 is_fallback=bool(final_event["is_fallback"]),
                 latency_ms=float(final_event["latency_ms"]),
                 total_tokens=int(final_event["total_tokens"]),
+                meta=final_event.get("meta") if isinstance(final_event.get("meta"), dict) else None,
             )
             return {"user_message": user_msg, "assistant_message": assistant_msg}
 
@@ -1208,6 +1257,7 @@ def create_app(
                         is_fallback=bool(event["is_fallback"]),
                         latency_ms=float(event["latency_ms"]),
                         total_tokens=int(event["total_tokens"]),
+                        meta=event.get("meta") if isinstance(event.get("meta"), dict) else None,
                     )
                     yield f"data: {json.dumps({'type': 'done', 'message': saved})}\n\n"
                 else:
@@ -1535,6 +1585,69 @@ def create_app(
                     yield f"data: {json.dumps(ev)}\n\n"
 
         return StreamingResponse(sse_companion(), media_type="text/event-stream")
+
+    @app.get("/api/bridge/extension.zip")
+    def api_bridge_extension_zip() -> Response:
+        ext_dir = get_extension_dir(project_root)
+        if not (ext_dir / "manifest.json").is_file():
+            raise HTTPException(status_code=404, detail="Extension bundle directory not found.")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(ext_dir.rglob("*")):
+                if item.is_file():
+                    zf.write(item, arcname=f"smartcore-extension/{item.relative_to(ext_dir).as_posix()}")
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="smartcore-extension.zip"'},
+        )
+
+    # --- Phase 4: Local Workspace Folder Explorer & Human-Approved Agent ---
+
+    @app.get("/api/workspace/recent")
+    def api_workspace_recent() -> dict[str, Any]:
+        return {"recent_folders": workspace_manager.recent_folders()}
+
+    @app.post("/api/workspace/open")
+    def api_workspace_open(body: WorkspaceOpenBody) -> dict[str, Any]:
+        try:
+            return workspace_manager.register_folder(body.path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/workspace/tree")
+    def api_workspace_tree(path: str, subpath: str = ".") -> dict[str, Any]:
+        try:
+            root = validate_workspace_root(path)
+            return list_workspace_tree(root, subpath=subpath)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/workspace/file")
+    def api_workspace_file(root: str, path: str, start_line: int = 1, end_line: int = 250) -> dict[str, Any]:
+        try:
+            ws_root = validate_workspace_root(root)
+            return read_workspace_file(ws_root, path, start_line=start_line, end_line=end_line)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/workspace/actions")
+    def api_workspace_actions(conversation_id: str | None = None) -> dict[str, Any]:
+        return {"actions": workspace_manager.list_actions(conversation_id=conversation_id)}
+
+    @app.post("/api/workspace/actions/{action_id}/approve")
+    async def api_workspace_approve(action_id: str) -> dict[str, Any]:
+        try:
+            return await workspace_manager.approve_action(action_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/workspace/actions/{action_id}/reject")
+    def api_workspace_reject(action_id: str) -> dict[str, Any]:
+        try:
+            return workspace_manager.reject_action(action_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.websocket("/api/bridge/ws")
     async def api_bridge_ws(websocket: WebSocket) -> None:
@@ -1868,6 +1981,7 @@ def main(argv: list[str] | None = None) -> int:
             stats_db_path=state_dir / "stats.db",
             media_db_path=state_dir / "media.db",
             settings_path=state_dir / "settings.json",
+            workspace_state_path=state_dir / "workspaces.json",
             dist_dir=args.dist_dir,
         )
         if args.open:

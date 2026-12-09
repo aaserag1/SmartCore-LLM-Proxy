@@ -142,7 +142,7 @@ npm start
 .\desktop\build-win.ps1
 ```
 
-Phase 1, Phase 2, and Phase 3 ship together: Dashboard, Key Vault, Multi-Model Chat (`/web` & `/image` commands), Integrations, Playwright Browser Agent (headless or visible browser + AI Web Tasks), Web Chat Bridge & Chrome/Edge Side Panel Extension (`extension/`, pairing logged-in web AI tabs via WebSocket or Persistent Playwright + outbound HMAC webhooks), Image Studio (BYOK: Gemini / OpenAI / fal.ai), and Video Studio (BYOK: Google Veo / fal.ai).
+Phase 1-4 ship together: Glass Bento Command Center Dashboard (SVG reliability charts, model-group analytics, searchable color telemetry), Key Vault, Multi-Model Chat (`/web` & `/image` commands + Local Workspace Folder Explorer & human-approved file edits/commands), In-App Quick Extension Add-on Drawer (`extension.zip` + Desktop folder opener), Integrations, Playwright Browser Agent, Web Chat Bridge & Chrome/Edge Side Panel Extension (`extension/`), Image Studio (BYOK), and Video Studio (BYOK).
 
 ### 4. Routing presets & multi-key pooling
 

@@ -16,6 +16,10 @@ import type {
   PresetItem,
   StatsResponse,
   StudioSettings,
+  WorkspaceAction,
+  WorkspaceFileReadResponse,
+  WorkspaceRecentFolder,
+  WorkspaceTreeResponse,
 } from "./types";
 
 declare global {
@@ -23,6 +27,9 @@ declare global {
     smartcoreDesktop?: {
       apiBase?: string;
       platform?: string;
+      isDesktop?: boolean;
+      selectFolder?: () => Promise<string | null>;
+      openExtensionFolder?: () => Promise<string | null>;
     };
   }
 }
@@ -141,6 +148,8 @@ export const api = {
       preferred_key_index?: number | null;
       temperature?: number;
       use_browser?: boolean;
+      workspace_root?: string | null;
+      allow_workspace_mutations?: boolean;
     },
     onEvent: (ev: Record<string, unknown>) => void
   ): Promise<void> {
@@ -269,4 +278,79 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ target_model, prompt }),
     }),
+  streamCompanion: async (
+    payload: {
+      mode: string;
+      prompt: string;
+      page_title?: string;
+      page_url?: string;
+      selection?: string;
+      page_text?: string;
+      model: string;
+      save_to_chat?: boolean;
+    },
+    onEvent: (ev: Record<string, unknown>) => void
+  ): Promise<void> => {
+    const res = await fetch(`${getApiBase()}/api/bridge/companion`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, stream: true }),
+    });
+    if (!res.ok || !res.body) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const line = block.split("\n").find((entry) => entry.startsWith("data:"));
+        if (!line) continue;
+        try {
+          onEvent(JSON.parse(line.slice(5).trim()));
+        } catch {
+          // ignore partial chunks
+        }
+      }
+    }
+  },
+  extensionZipUrl: () => `${getApiBase()}/api/bridge/extension.zip`,
+
+  recentWorkspaces: () =>
+    requestJson<{ recent_folders: WorkspaceRecentFolder[] }>("/api/workspace/recent"),
+  openWorkspace: (path: string) =>
+    requestJson<WorkspaceTreeResponse>("/api/workspace/open", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  getWorkspaceTree: (path: string, subpath = ".") =>
+    requestJson<WorkspaceTreeResponse>(
+      `/api/workspace/tree?path=${encodeURIComponent(path)}&subpath=${encodeURIComponent(subpath)}`
+    ),
+  readWorkspaceFile: (root: string, path: string, startLine = 1, endLine = 250) =>
+    requestJson<WorkspaceFileReadResponse>(
+      `/api/workspace/file?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}&start_line=${startLine}&end_line=${endLine}`
+    ),
+  listWorkspaceActions: (conversationId?: string) =>
+    requestJson<{ actions: WorkspaceAction[] }>(
+      conversationId
+        ? `/api/workspace/actions?conversation_id=${encodeURIComponent(conversationId)}`
+        : "/api/workspace/actions"
+    ),
+  approveWorkspaceAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(
+      `/api/workspace/actions/${encodeURIComponent(actionId)}/approve`,
+      { method: "POST" }
+    ),
+  rejectWorkspaceAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(
+      `/api/workspace/actions/${encodeURIComponent(actionId)}/reject`,
+      { method: "POST" }
+    ),
 };

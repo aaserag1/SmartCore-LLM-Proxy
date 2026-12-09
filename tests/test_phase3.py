@@ -264,7 +264,7 @@ class StudioApiWebBridgeTests(unittest.TestCase):
 
                 with TestClient(app) as client:
                     caps = client.get("/api/capabilities").json()
-                    self.assertEqual(caps["phase"], 3)
+                    self.assertGreaterEqual(caps["phase"], 3)
                     self.assertTrue(any(m["id"] == "web_bridge" and m["status"] == "ready" for m in caps["modules"]))
 
                     status = client.get("/api/bridge/status").json()

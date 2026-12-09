@@ -146,6 +146,11 @@ export interface ChatMessage {
   is_fallback: number;
   latency_ms: number;
   total_tokens: number;
+  meta?: {
+    workspace_root?: string;
+    tool_trace?: Array<{ step: number; tool: string; summary: string }>;
+    pending_actions?: WorkspaceAction[];
+  };
   created_at: string;
 }
 
@@ -271,4 +276,50 @@ export interface BridgeStatusResponse {
   };
   adapters: BridgeAdapter[];
   recent_events: BridgeEvent[];
+}
+
+export interface WorkspaceEntry {
+  path: string;
+  name: string;
+  kind: "dir" | "file";
+  size: number;
+  depth: number;
+}
+
+export interface WorkspaceRecentFolder {
+  path: string;
+  name: string;
+  exists: boolean;
+}
+
+export interface WorkspaceTreeResponse {
+  root: string;
+  name: string;
+  entries: WorkspaceEntry[];
+  truncated: boolean;
+  recent_folders?: WorkspaceRecentFolder[];
+}
+
+export interface WorkspaceFileReadResponse {
+  path: string;
+  total_lines: number;
+  start_line: number;
+  end_line: number;
+  content: string;
+  truncated: boolean;
+}
+
+export interface WorkspaceAction {
+  id: string;
+  conversation_id: string;
+  workspace_root: string;
+  tool: "write_file" | "edit_file" | "run_command";
+  args: Record<string, unknown>;
+  reason: string;
+  preview: string;
+  status: "pending" | "executed" | "rejected" | "failed";
+  output: string;
+  error: string;
+  created_at: string;
+  updated_at: string;
 }
