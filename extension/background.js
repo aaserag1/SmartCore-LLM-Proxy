@@ -3,6 +3,8 @@ const DEFAULT_SETTINGS = {
   pairingToken: "",
   lang: "ar",
   saveToChat: true,
+  floatingWidgetEnabled: true,
+  preferredModel: "",
   attachedTabs: {}, // { [tabId]: { enabled: true, adapterId?: string } }
 };
 
@@ -211,34 +213,103 @@ async function forwardPromptToTab(req) {
   }
 }
 
+async function pickCompanionModel(settings, senderTabId) {
+  const base = (settings.studioUrl || "http://127.0.0.1:4010").replace(/\/$/, "");
+  const avoidId = senderTabId ? `bridge/ext:${senderTabId}` : "";
+  if (settings.preferredModel && settings.preferredModel !== avoidId) {
+    return settings.preferredModel;
+  }
+  try {
+    const res = await fetch(`${base}/api/health`);
+    if (res.ok) {
+      const data = await res.json();
+      const models = Array.isArray(data.models) ? data.models : [];
+      const bridgeList = models.filter((m) => m.startsWith("bridge/") && m !== avoidId);
+      if (bridgeList.length > 0) return bridgeList[0];
+      const apiList = models.filter((m) => !m.startsWith("bridge/"));
+      if (apiList.length > 0) return apiList[0];
+    }
+  } catch {}
+  return "smart-core";
+}
+
+function registerContextMenus() {
+  if (!chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "smartcore-root",
+      title: "SmartCore Muse",
+      contexts: ["selection", "page"],
+    });
+    chrome.contextMenus.create({
+      id: "smartcore-explain-selection",
+      parentId: "smartcore-root",
+      title: "شرح النص المحدد (Explain)",
+      contexts: ["selection"],
+    });
+    chrome.contextMenus.create({
+      id: "smartcore-translate-ar",
+      parentId: "smartcore-root",
+      title: "ترجمة للعربية (Translate AR)",
+      contexts: ["selection", "page"],
+    });
+    chrome.contextMenus.create({
+      id: "smartcore-summarize-page",
+      parentId: "smartcore-root",
+      title: "تلخيص الصفحة (Summarize)",
+      contexts: ["page"],
+    });
+    chrome.contextMenus.create({
+      id: "smartcore-ask-selection",
+      parentId: "smartcore-root",
+      title: "فتح في المساعد الجانبي",
+      contexts: ["selection", "page"],
+    });
+  });
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   if (chrome.sidePanel?.setPanelBehavior) {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: "smartcore-ask-selection",
-      title: "Ask SmartCore Companion",
-      contexts: ["selection", "page"],
-    });
-  });
+  registerContextMenus();
   await connectWebSocket();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  registerContextMenus();
   void connectWebSocket();
 });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== "smartcore-ask-selection" || !tab?.id) return;
-  await chrome.storage.local.set({
-    pendingCompanionSelection: info.selectionText || "",
-    pendingCompanionTrigger: Date.now(),
+if (chrome.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (!tab?.id) return;
+    const modeMap = {
+      "smartcore-explain-selection": "explain",
+      "smartcore-translate-ar": "translate_ar",
+      "smartcore-summarize-page": "summarize",
+      "smartcore-ask-selection": "ask",
+    };
+    const mode = modeMap[info.menuItemId];
+    if (!mode) return;
+
+    if (chrome.sidePanel?.open) {
+      chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+    }
+
+    const actionPayload = {
+      mode,
+      selection: info.selectionText || "",
+      page_title: tab.title || "",
+      page_url: tab.url || "",
+      auto_run: mode !== "ask",
+      timestamp: Date.now(),
+    };
+    void chrome.storage.local.set({ pendingCompanionAction: actionPayload }).then(() => {
+      chrome.runtime.sendMessage({ type: "companion_trigger_action", action: actionPayload }).catch(() => {});
+    });
   });
-  if (chrome.sidePanel?.open) {
-    await chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
-  }
-});
+}
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (!changeInfo.url && !changeInfo.title && changeInfo.status !== "complete") return;
@@ -258,7 +329,82 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "inline_companion") return;
+  let aborted = false;
+  const controller = new AbortController();
+  port.onDisconnect.addListener(() => {
+    aborted = true;
+    controller.abort();
+  });
+
+  port.onMessage.addListener(async (msg) => {
+    if (msg?.type !== "start_companion") return;
+    const settings = await getSettings();
+    const base = (settings.studioUrl || "http://127.0.0.1:4010").replace(/\/$/, "");
+    const model = msg.model || (await pickCompanionModel(settings, port.sender?.tab?.id));
+    port.postMessage({ type: "model", model });
+
+    try {
+      const res = await fetch(`${base}/api/bridge/companion`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SmartCore-Bridge-Token": settings.pairingToken || "",
+        },
+        body: JSON.stringify({
+          mode: msg.mode || "ask",
+          prompt: msg.prompt || "",
+          page_title: msg.page_title || "",
+          page_url: msg.page_url || "",
+          selection: msg.selection || "",
+          page_text: msg.page_text || "",
+          model,
+          conversation_id: msg.conversation_id || null,
+          save_to_chat: Boolean(settings.saveToChat),
+          stream: true,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        const errJson = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(errJson.detail || `HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (!aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split("\n\n");
+        buffer = blocks.pop() || "";
+        for (const block of blocks) {
+          const dataLine = block.split("\n").find((l) => l.startsWith("data:"));
+          if (!dataLine) continue;
+          try {
+            const ev = JSON.parse(dataLine.slice(5).trim());
+            if (!aborted) port.postMessage(ev);
+          } catch {}
+        }
+      }
+    } catch (err) {
+      if (!aborted) {
+        port.postMessage({
+          type: "error",
+          message:
+            err?.name === "AbortError"
+              ? "Stopped."
+              : `${err?.message || err} (تأكد من تشغيل SmartCore Studio أو ربط التوكن)`,
+        });
+      }
+    }
+  });
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (
     message.type === "prompt_delta" ||
     message.type === "prompt_replace" ||
@@ -276,6 +422,27 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       });
     }
     return false;
+  }
+
+  if (message.type === "open_companion_action") {
+    const tabId = sender?.tab?.id;
+    let openPromise = Promise.resolve(false);
+    if (tabId && chrome.sidePanel?.open) {
+      openPromise = chrome.sidePanel
+        .open({ tabId })
+        .then(() => true)
+        .catch(() => false);
+    }
+    const actionPayload = {
+      ...(message.action || {}),
+      timestamp: Date.now(),
+    };
+    chrome.storage.local.set({ pendingCompanionAction: actionPayload }).then(async () => {
+      const opened = await openPromise;
+      chrome.runtime.sendMessage({ type: "companion_trigger_action", action: actionPayload }).catch(() => {});
+      sendResponse({ ok: true, panelOpened: opened });
+    });
+    return true;
   }
 
   if (message.type === "get_bridge_status") {

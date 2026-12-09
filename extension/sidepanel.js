@@ -5,16 +5,22 @@ const STRINGS = {
     studioUrlLabel: "رابط SmartCore Studio",
     tokenLabel: "توكن الربط المحلي (Pairing Token)",
     saveToChatLabel: "حفظ المحادثات في SmartCore Studio",
+    floatingWidgetLabel: "إظهار الشريط العائم عند التحديد + الزر السريع (Muse)",
     connectBtn: "حفظ والاتصال",
     refreshBtn: "تحديث",
     tabCompanion: "مساعد الصفحة",
     tabBridge: "جسر الشات المفتوح",
     quickSummarize: "تلخيص الصفحة",
     quickExplain: "شرح المحدد",
+    quickTranslate: "ترجمة عربي",
     quickPoints: "أهم النقاط",
+    quickRewrite: "صياغة",
+    quickExtract: "استخراج",
     modelLabel: "الموديل:",
     promptPlaceholder: "اسأل عن هذه الصفحة أو اكتب أي طلب...",
     sendBtn: "إرسال",
+    copyBtn: "نسخ",
+    copiedBtn: "تم ✓",
     currentTabTitle: "التبويب الحالي",
     attachBtn: "ربط التبويب بالجسر",
     detachBtn: "فصل",
@@ -24,6 +30,7 @@ const STRINGS = {
     noAttachedTabs: "لا توجد تبويبات مربوطة بعد.",
     enableBtn: "تفعيل",
     pauseBtn: "إيقاف مؤقت",
+    selectionPrefix: "محدد:",
   },
   en: {
     connected: "Connected",
@@ -31,16 +38,22 @@ const STRINGS = {
     studioUrlLabel: "SmartCore Studio URL",
     tokenLabel: "Local Pairing Token",
     saveToChatLabel: "Sync chats to SmartCore Studio history",
+    floatingWidgetLabel: "Show Floating Selection Bar & Quick Dot (Muse)",
     connectBtn: "Save & Connect",
     refreshBtn: "Refresh",
     tabCompanion: "Page Companion",
     tabBridge: "Web Chat Bridge",
     quickSummarize: "Summarize Page",
     quickExplain: "Explain Selection",
+    quickTranslate: "Translate AR",
     quickPoints: "Key Points",
+    quickRewrite: "Rewrite",
+    quickExtract: "Extract",
     modelLabel: "Model:",
     promptPlaceholder: "Ask about this page or type a prompt...",
     sendBtn: "Send",
+    copyBtn: "Copy",
+    copiedBtn: "Copied ✓",
     currentTabTitle: "Current Tab",
     attachBtn: "Attach Tab to Bridge",
     detachBtn: "Detach",
@@ -50,6 +63,7 @@ const STRINGS = {
     noAttachedTabs: "No attached bridge tabs yet.",
     enableBtn: "Enable",
     pauseBtn: "Pause",
+    selectionPrefix: "Selected:",
   },
 };
 
@@ -58,6 +72,8 @@ let currentSettings = {
   studioUrl: "http://127.0.0.1:4010",
   pairingToken: "",
   saveToChat: true,
+  floatingWidgetEnabled: true,
+  preferredModel: "",
 };
 let activeConversationId = null;
 let currentPageContext = { title: "", url: "", selection: "", page_text: "" };
@@ -96,22 +112,27 @@ function applyI18n() {
 async function fetchModels() {
   const base = currentSettings.studioUrl.replace(/\/$/, "");
   const select = el("modelSelect");
-  const prev = select.value;
+  const prev = select.value || currentSettings.preferredModel;
   try {
     const res = await fetch(`${base}/api/health`);
     if (!res.ok) throw new Error();
     const data = await res.json();
-    const list = Array.isArray(data.models) && data.models.length > 0
-      ? data.models
-      : ["smart-core"];
+    const bridgeModels = Array.isArray(data.bridge_models) ? data.bridge_models : [];
+    const baseModels = Array.isArray(data.models) ? data.models : [];
+    const list = Array.from(new Set([...bridgeModels, ...baseModels]));
+    const finalList = list.length > 0 ? list : ["smart-core"];
     select.innerHTML = "";
-    list.forEach((m) => {
+    finalList.forEach((m) => {
       const opt = document.createElement("option");
       opt.value = m;
       opt.textContent = m;
       select.appendChild(opt);
     });
-    if (prev && list.includes(prev)) select.value = prev;
+    if (prev && finalList.includes(prev)) {
+      select.value = prev;
+    } else if (bridgeModels.length > 0 && !currentSettings.preferredModel) {
+      select.value = bridgeModels[0];
+    }
   } catch {
     if (select.options.length === 0) {
       const opt = document.createElement("option");
@@ -120,6 +141,19 @@ async function fetchModels() {
       select.appendChild(opt);
     }
   }
+}
+
+function updateSelectionBanner(selectionText) {
+  const banner = el("selectionBanner");
+  const clean = (selectionText || "").trim();
+  if (!clean) {
+    banner.textContent = "";
+    banner.classList.add("hidden");
+    return;
+  }
+  const dict = STRINGS[currentLang];
+  banner.textContent = `${dict.selectionPrefix} ${clean.slice(0, 110)}`;
+  banner.classList.remove("hidden");
 }
 
 async function readActiveTabContext() {
@@ -140,9 +174,11 @@ async function readActiveTabContext() {
         currentPageContext = ctx;
         el("pageTitleText").textContent = ctx.title || tab.title || "";
         el("pageUrlText").textContent = ctx.url || tab.url || "";
+        updateSelectionBanner(ctx.selection || "");
       }
     } catch {
       currentPageContext = { title: tab.title || "", url: tab.url || "", selection: "", page_text: "" };
+      updateSelectionBanner("");
     }
   }
 }
@@ -254,36 +290,58 @@ async function refreshBridgeState() {
 
 function appendBubble(role, text, meta = "") {
   const log = el("chatLog");
+  const dict = STRINGS[currentLang];
   const node = document.createElement("div");
   node.className = `msg ${role === "user" ? "msg-user" : "msg-assistant"}`;
-  if (meta) {
-    const m = document.createElement("div");
-    m.className = "msg-meta";
-    m.textContent = meta;
-    node.appendChild(m);
-  }
   const body = document.createElement("div");
   body.textContent = text;
+
+  if (role === "assistant") {
+    const header = document.createElement("div");
+    header.className = "msg-meta";
+    const modelSpan = document.createElement("span");
+    modelSpan.textContent = meta || "SmartCore";
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "copy-mini";
+    copyBtn.textContent = dict.copyBtn;
+    copyBtn.onclick = async () => {
+      await navigator.clipboard.writeText(body.textContent || "");
+      copyBtn.textContent = dict.copiedBtn;
+      setTimeout(() => {
+        copyBtn.textContent = dict.copyBtn;
+      }, 1200);
+    };
+    header.append(modelSpan, copyBtn);
+    node.appendChild(header);
+  }
+
   node.appendChild(body);
   log.appendChild(node);
   log.scrollTop = log.scrollHeight;
   return body;
 }
 
-async function sendCompanion(mode = "ask", customPrompt = "") {
+async function sendCompanion(mode = "ask", customPrompt = "", overrideContext = null) {
   if (isSending) return;
   const promptText = (customPrompt || el("promptInput").value || "").trim();
   if (!promptText && mode === "ask") return;
 
   await readActiveTabContext();
+  if (overrideContext) {
+    currentPageContext = { ...currentPageContext, ...overrideContext };
+    updateSelectionBanner(currentPageContext.selection || "");
+  }
+
   const dict = STRINGS[currentLang];
-  const displayPrompt =
-    promptText ||
-    (mode === "summarize"
-      ? dict.quickSummarize
-      : mode === "explain"
-      ? dict.quickExplain
-      : dict.quickPoints);
+  const labelMap = {
+    summarize: dict.quickSummarize,
+    explain: dict.quickExplain,
+    translate_ar: dict.quickTranslate,
+    key_points: dict.quickPoints,
+    rewrite: dict.quickRewrite,
+    extract: dict.quickExtract,
+  };
+  const displayPrompt = promptText || labelMap[mode] || mode;
 
   el("promptInput").value = "";
   appendBubble("user", displayPrompt);
@@ -338,6 +396,9 @@ async function sendCompanion(mode = "ask", customPrompt = "") {
           if (ev.type === "delta" && typeof ev.content === "string") {
             fullText += ev.content;
             assistantBody.textContent = fullText;
+          } else if (ev.type === "replace" && typeof ev.content === "string") {
+            fullText = ev.content;
+            assistantBody.textContent = fullText;
           } else if (ev.type === "done") {
             if (ev.content) assistantBody.textContent = ev.content;
             if (ev.conversation_id) activeConversationId = ev.conversation_id;
@@ -356,35 +417,56 @@ async function sendCompanion(mode = "ask", customPrompt = "") {
   }
 }
 
+async function consumePendingAction(action) {
+  if (!action) return;
+  el("tabCompanionBtn").click();
+  updateSelectionBanner(action.selection || "");
+  if (action.auto_run && action.mode) {
+    await sendCompanion(action.mode, action.prompt || "", action);
+  } else if (action.selection) {
+    el("promptInput").value = action.selection;
+    el("promptInput").focus();
+  }
+}
+
 async function init() {
   const stored = await chrome.storage.local.get([
     "studioUrl",
     "pairingToken",
     "lang",
     "saveToChat",
-    "pendingCompanionSelection",
+    "floatingWidgetEnabled",
+    "preferredModel",
+    "pendingCompanionAction",
   ]);
   currentLang = stored.lang || "ar";
   currentSettings = {
     studioUrl: stored.studioUrl || "http://127.0.0.1:4010",
     pairingToken: stored.pairingToken || "",
     saveToChat: stored.saveToChat !== false,
+    floatingWidgetEnabled: stored.floatingWidgetEnabled !== false,
+    preferredModel: stored.preferredModel || "",
   };
 
   el("studioUrlInput").value = currentSettings.studioUrl;
   el("tokenInput").value = currentSettings.pairingToken;
   el("saveChatCheck").checked = currentSettings.saveToChat;
+  el("floatingWidgetCheck").checked = currentSettings.floatingWidgetEnabled;
   if (!currentSettings.pairingToken) {
     el("settingsPanel").classList.remove("hidden");
   }
 
   applyI18n();
   await readActiveTabContext();
-  if (stored.pendingCompanionSelection) {
-    el("promptInput").value = `Explain:\n${stored.pendingCompanionSelection}`;
-    await chrome.storage.local.remove("pendingCompanionSelection");
-  }
   await refreshBridgeState();
+
+  if (stored.pendingCompanionAction) {
+    const pending = stored.pendingCompanionAction;
+    await chrome.storage.local.remove("pendingCompanionAction");
+    if (Date.now() - (pending.timestamp || 0) < 60000) {
+      await consumePendingAction(pending);
+    }
+  }
 
   el("langBtn").onclick = async () => {
     currentLang = currentLang === "ar" ? "en" : "ar";
@@ -397,11 +479,25 @@ async function init() {
     el("settingsPanel").classList.toggle("hidden");
   };
 
+  el("floatingWidgetCheck").onchange = async () => {
+    currentSettings.floatingWidgetEnabled = el("floatingWidgetCheck").checked;
+    await chrome.storage.local.set({
+      floatingWidgetEnabled: currentSettings.floatingWidgetEnabled,
+    });
+  };
+
+  el("modelSelect").onchange = async () => {
+    currentSettings.preferredModel = el("modelSelect").value;
+    await chrome.storage.local.set({ preferredModel: currentSettings.preferredModel });
+  };
+
   el("saveConnBtn").onclick = async () => {
     currentSettings = {
+      ...currentSettings,
       studioUrl: el("studioUrlInput").value.trim() || "http://127.0.0.1:4010",
       pairingToken: el("tokenInput").value.trim(),
       saveToChat: el("saveChatCheck").checked,
+      floatingWidgetEnabled: el("floatingWidgetCheck").checked,
     };
     await chrome.storage.local.set(currentSettings);
     await chrome.runtime.sendMessage({ type: "reconnect_bridge" });
@@ -468,6 +564,9 @@ async function init() {
     if (msg.type === "bridge_ws_state") {
       updateStatusBadge(Boolean(msg.connected), msg.error || "");
       void refreshBridgeState();
+    } else if (msg.type === "companion_trigger_action" && msg.action) {
+      void chrome.storage.local.remove("pendingCompanionAction");
+      void consumePendingAction(msg.action);
     }
   });
 

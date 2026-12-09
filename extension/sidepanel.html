@@ -35,6 +35,10 @@
           <input id="saveChatCheck" type="checkbox" checked />
           <span data-i18n="saveToChatLabel">حفظ المحادثات في SmartCore Studio</span>
         </label>
+        <label class="check-row">
+          <input id="floatingWidgetCheck" type="checkbox" checked />
+          <span data-i18n="floatingWidgetLabel">إظهار الشريط العائم عند التحديد + الزر السريع (Muse)</span>
+        </label>
         <div class="row-actions">
           <button id="saveConnBtn" class="primary-btn" data-i18n="connectBtn">حفظ والاتصال</button>
           <button id="refreshBtn" class="ghost-btn" data-i18n="refreshBtn">تحديث</button>
@@ -55,6 +59,7 @@
         <div class="page-chip">
           <div id="pageTitleText" class="page-title">—</div>
           <div id="pageUrlText" class="page-url" dir="ltr"></div>
+          <div id="selectionBanner" class="selection-chip hidden"></div>
         </div>
 
         <div class="quick-actions">
@@ -64,8 +69,17 @@
           <button class="chip-btn" data-mode="explain" data-i18n="quickExplain">
             شرح المحدد
           </button>
+          <button class="chip-btn" data-mode="translate_ar" data-i18n="quickTranslate">
+            ترجمة عربي
+          </button>
           <button class="chip-btn" data-mode="key_points" data-i18n="quickPoints">
             أهم النقاط
+          </button>
+          <button class="chip-btn" data-mode="rewrite" data-i18n="quickRewrite">
+            صياغة
+          </button>
+          <button class="chip-btn" data-mode="extract" data-i18n="quickExtract">
+            استخراج
           </button>
         </div>
 

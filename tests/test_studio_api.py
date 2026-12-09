@@ -4,6 +4,7 @@ import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -151,6 +152,13 @@ general_settings:
                     encoding="utf-8",
                 )
 
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    unused_gw_port = int(s.getsockname()[1])
+                settings_file = root / ".smartcore" / "settings.json"
+                settings_file.parent.mkdir(parents=True, exist_ok=True)
+                settings_file.write_text(json.dumps({"port": unused_gw_port}), encoding="utf-8")
+
                 clean_env: dict[str, str] = {}
                 with patch.dict("os.environ", clean_env, clear=True):
                     app = studio_api.create_app(
@@ -159,7 +167,7 @@ general_settings:
                         env_path=env_file,
                         chat_db_path=root / ".smartcore" / "chat.db",
                         stats_db_path=root / ".smartcore" / "stats.db",
-                        settings_path=root / ".smartcore" / "settings.json",
+                        settings_path=settings_file,
                         dist_dir=root / "missing-dist",
                     )
                     with TestClient(app) as client:

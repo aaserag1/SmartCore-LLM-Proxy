@@ -354,7 +354,7 @@ class StudioApiWebBridgeTests(unittest.TestCase):
 
                         # Pump extension replies in a worker thread while TestClient makes HTTP calls
                         stop_flag = threading.Event()
-                        mode_holder = {"mode": "ok"}
+                        mode_holder = {"mode": "ok", "last_prompt": ""}
 
                         def _extension_responder() -> None:
                             while not stop_flag.is_set():
@@ -364,6 +364,7 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                                     break
                                 if req.get("type") != "prompt_request":
                                     continue
+                                mode_holder["last_prompt"] = str(req.get("prompt") or "")
                                 rid = req["request_id"]
                                 if mode_holder["mode"] == "human_gate":
                                     ws.send_json(
@@ -450,6 +451,23 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                         self.assertEqual(comp_res.status_code, 200, comp_res.text)
                         self.assertEqual(comp_res.json()["content"], "DeepSeek Web Answer")
                         self.assertTrue(comp_res.json()["conversation_id"])
+
+                        trans_res = client.post(
+                            "/api/bridge/companion",
+                            headers={"X-SmartCore-Bridge-Token": token},
+                            json={
+                                "mode": "translate_ar",
+                                "selection": "Selected English snippet",
+                                "page_title": "Docs Page",
+                                "page_url": "https://example.com/docs",
+                                "model": "bridge/auto",
+                                "save_to_chat": False,
+                                "stream": False,
+                            },
+                        )
+                        self.assertEqual(trans_res.status_code, 200, trans_res.text)
+                        self.assertIn("Arabic", mode_holder["last_prompt"])
+                        self.assertIn("Selected English snippet", mode_holder["last_prompt"])
 
                         # 4) Verify Outbound Webhook received HMAC-signed chat.completed events
                         self.assertGreaterEqual(len(webhook_hits), 1)

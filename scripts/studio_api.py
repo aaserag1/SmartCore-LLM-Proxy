@@ -650,9 +650,12 @@ def create_app(
         media_root=media_root,
     )
     background_tasks: set[asyncio.Task[Any]] = set()
+    initial_settings = _load_studio_settings(cfg_settings_path)
     gateway = GatewayProcessManager(
         project_root=project_root, config_path=cfg_path, env_path=env_file
     )
+    gateway._host = str(initial_settings.get("host") or "127.0.0.1")
+    gateway._port = int(initial_settings.get("port") or 4000)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -706,9 +709,14 @@ def create_app(
         task_prompt = payload.prompt.strip()
         if not task_prompt:
             defaults = {
-                "summarize": "Summarize the key points of this page clearly in bullet points.",
-                "explain": "Explain the selected text or main topic simply and concisely.",
-                "key_points": "Extract actionable takeaways and main facts from this page.",
+                "summarize": "Summarize the key points of this page clearly in structured bullet points.",
+                "explain": "Explain the selected text or main topic simply with clear examples.",
+                "key_points": "Extract actionable takeaways, key facts, and numbers from this content.",
+                "translate_ar": "Translate this content into clear, natural Arabic while preserving technical terms and structure.",
+                "translate_en": "Translate this content into clear, natural English while preserving technical terms and structure.",
+                "rewrite": "Rewrite and polish this text so it is clearer, concise, and professional while keeping its original meaning.",
+                "extract": "Extract key commands, code snippets, structured data, links, or entities from this content.",
+                "reply": "Draft a helpful, concise reply or response based on this page or message.",
             }
             task_prompt = defaults.get(mode, "Help me understand this webpage.")
 
@@ -1594,7 +1602,15 @@ def create_app(
                 conv_id = chat_store.create_conversation(
                     title=title or "Browser Companion", model=body.model
                 )["id"]
-            user_prompt_text = body.prompt.strip() or f"[{body.mode}] {body.page_title or body.page_url}"
+            snippet_hint = (
+                f": {body.selection.strip()[:90]}"
+                if body.selection and not body.prompt.strip()
+                else ""
+            )
+            user_prompt_text = (
+                body.prompt.strip()
+                or f"[{body.mode}] {body.page_title or body.page_url}{snippet_hint}"
+            )
             chat_store.add_message(
                 conv_id,
                 role="user",
