@@ -532,6 +532,12 @@ async def stream_chat_completion(
                         except json.JSONDecodeError:
                             continue
 
+                        if isinstance(chunk.get("error"), dict):
+                            err_msg = str(chunk["error"].get("message") or chunk["error"])
+                            errors.append(f"{attempt['key_label']}: {err_msg}")
+                            full_text.clear()
+                            break
+
                         if isinstance(chunk.get("model"), str) and chunk["model"]:
                             actual_model = chunk["model"]
                         usage = chunk.get("usage")
@@ -559,8 +565,9 @@ async def stream_chat_completion(
                 finished = datetime.now(timezone.utc)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 content = "".join(full_text)
-                if not content and not sent_meta:
-                    errors.append(f"{attempt['key_label']} returned empty stream.")
+                if not content:
+                    if not any(attempt["key_label"] in e for e in errors):
+                        errors.append(f"{attempt['key_label']} returned empty stream.")
                     continue
 
                 if not attempt["via_gateway"]:

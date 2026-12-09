@@ -151,12 +151,14 @@ export const api = {
       workspace_root?: string | null;
       allow_workspace_mutations?: boolean;
     },
-    onEvent: (ev: Record<string, unknown>) => void
+    onEvent: (ev: Record<string, unknown>) => void,
+    signal?: AbortSignal
   ): Promise<void> {
     const res = await fetch(`${getApiBase()}/api/chats/${chatId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, stream: true }),
+      signal,
     });
     if (!res.ok || !res.body) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));

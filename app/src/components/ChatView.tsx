@@ -73,6 +73,7 @@ export function ChatView({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadActions = async (convId?: string) => {
     if (!convId) return;
@@ -94,7 +95,13 @@ export function ChatView({
     if (!activeChat && res.conversations.length > 0) {
       const detail = await api.getChat(res.conversations[0].id);
       setActiveChat(detail);
-      setSelectedModel(detail.model || models[0] || "smart-core");
+      const bridgeList = models.filter((m) => m.startsWith("bridge/"));
+      const hasKeys = (keyInventory?.providers ?? []).some((p) => p.configured);
+      if (!hasKeys && bridgeList.length > 0) {
+        setSelectedModel(bridgeList[0]);
+      } else {
+        setSelectedModel(detail.model || models[0] || "smart-core");
+      }
       void loadActions(detail.id);
     }
   };
@@ -198,11 +205,25 @@ export function ChatView({
     }
   };
 
+  const bridgeModels = models.filter((m) => m.startsWith("bridge/"));
+  const apiModels = models.filter((m) => !m.startsWith("bridge/"));
   const configuredProviders =
     keyInventory?.providers.filter((p) => p.configured) ?? [];
   const selectedProviderEntry = configuredProviders.find(
     (p) => p.provider === preferredProvider
   );
+
+  useEffect(() => {
+    if (
+      bridgeModels.length > 0 &&
+      configuredProviders.length === 0 &&
+      !selectedModel.startsWith("bridge/") &&
+      !sending
+    ) {
+      setSelectedModel(bridgeModels[0]);
+      setError((prev) => (prev && prev.includes("API keys") ? null : prev));
+    }
+  }, [bridgeModels.length, configuredProviders.length]);
 
   const handleSend = async () => {
     const text = input.trim();
@@ -247,6 +268,8 @@ export function ChatView({
       );
 
       let accumulated = "";
+      const controller = new AbortController();
+      abortRef.current = controller;
       await api.streamMessage(
         targetId,
         {
@@ -280,7 +303,8 @@ export function ChatView({
           } else if (ev.type === "error" && typeof ev.message === "string") {
             setError(ev.message);
           }
-        }
+        },
+        controller.signal
       );
 
       const refreshed = await api.getChat(targetId);
@@ -290,8 +314,13 @@ export function ChatView({
       setConversations(listRes.conversations);
       onStatsRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to send message.");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setError("Stopped.");
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to send message.");
+      }
     } finally {
+      abortRef.current = null;
       setStreamingText("");
       setStreamingTrace([]);
       setStreamingPending([]);
@@ -461,13 +490,24 @@ export function ChatView({
               onChange={(e) => setSelectedModel(e.target.value)}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100 focus:border-emerald-500 focus:outline-none"
             >
-              {(models.length > 0 ? models : ["smart-core", "smart-reasoning"]).map(
-                (m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                )
+              {bridgeModels.length > 0 && (
+                <optgroup label="🌐 Web Chat Bridge">
+                  {bridgeModels.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </optgroup>
               )}
+              <optgroup label="🔑 API Models">
+                {(apiModels.length > 0 ? apiModels : ["smart-core", "smart-reasoning"]).map(
+                  (m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  )
+                )}
+              </optgroup>
             </select>
           </div>
 
@@ -583,8 +623,19 @@ export function ChatView({
         </div>
 
         {error && (
-          <div className="mx-4 mb-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-            {error}
+          <div className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <span>{error}</span>
+            {bridgeModels.length > 0 && !selectedModel.startsWith("bridge/") && (
+              <button
+                onClick={() => {
+                  setSelectedModel(bridgeModels[0]);
+                  setError(null);
+                }}
+                className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                Use Browser Bridge ({bridgeModels[0]})
+              </button>
+            )}
           </div>
         )}
 
@@ -607,14 +658,24 @@ export function ChatView({
               }
               className="flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
             />
-            <button
-              onClick={() => void handleSend()}
-              disabled={sending || !input.trim()}
-              className="inline-flex h-11 items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
-            >
-              <Send className="h-4 w-4" />
-              {sending ? t.sending : t.send}
-            </button>
+            {sending ? (
+              <button
+                onClick={() => abortRef.current?.abort()}
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-rose-500/20 px-4 text-sm font-medium text-rose-300 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
+              >
+                <X className="h-4 w-4" />
+                Stop
+              </button>
+            ) : (
+              <button
+                onClick={() => void handleSend()}
+                disabled={!input.trim()}
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" />
+                {t.send}
+              </button>
+            )}
           </div>
         </div>
       </div>

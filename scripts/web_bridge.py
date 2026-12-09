@@ -62,23 +62,34 @@ DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
         "url": "https://gemini.google.com/app",
         "host_patterns": ["gemini.google.com"],
         "input_selectors": [
+            "rich-textarea div.ql-editor[contenteditable='true']",
             "rich-textarea div[contenteditable='true']",
+            "div[contenteditable='true'][role='textbox']",
             "div[contenteditable='true'][aria-label*='prompt' i]",
             "textarea",
             "[contenteditable='true']",
         ],
         "send_selectors": [
-            "button[aria-label*='Send' i]",
             "button.send-button",
+            "div.send-button-container button",
+            "button[aria-label*='إرسال']",
+            "button[aria-label*='Send' i]",
+            "button[mattooltip*='إرسال']",
             "button[mattooltip*='Send' i]",
         ],
         "response_selectors": [
+            "model-response .model-response-text",
             "model-response message-content",
-            ".model-response-text",
+            "[id^='model-response-message-content']",
+            "response-container message-content",
+            ".markdown-main-panel",
+            "message-content .markdown",
             "message-content",
         ],
         "stop_selectors": [
+            "button[aria-label*='إيقاف']",
             "button[aria-label*='Stop' i]",
+            "button.send-button.stop",
             "mat-icon[fonticon='stop']",
         ],
         "submit_on_enter": True,
@@ -222,7 +233,6 @@ DEFAULT_WEB_ADAPTERS: dict[str, dict[str, Any]] = {
 _CHALLENGE_PHRASES = (
     "verify you are human",
     "verify that you are human",
-    "just a moment",
     "checking your browser before accessing",
     "human verification",
     "complete the security check",
@@ -310,6 +320,13 @@ def detect_human_gate(
     lowered_title = title.strip().lower()
     lowered_body = body_text[:2500].strip().lower()
     combined = f"{lowered_title}\n{lowered_body}"
+    if lowered_title.startswith("just a moment") or (
+        "just a moment" in combined and len(lowered_body) < 700
+    ):
+        return (
+            True,
+            "Human verification gate detected ('just a moment'). Complete it directly in the browser window and retry.",
+        )
     for phrase in _CHALLENGE_PHRASES:
         if phrase in combined:
             return (
@@ -632,15 +649,20 @@ class WebBridgeManager:
                     url = str(item.get("url") or "").strip()
                     if not raw_tab_id or not url:
                         continue
-                    adapter_id = str(
-                        item.get("adapter_id") or detect_site_adapter_id(url, adapters)
-                    ).strip().lower()
+                    detected_id = detect_site_adapter_id(url, adapters)
+                    raw_adapter = str(item.get("adapter_id") or "").strip().lower()
+                    if item.get("manual_adapter") and raw_adapter in adapters:
+                        adapter_id = raw_adapter
+                    elif detected_id != "custom":
+                        adapter_id = detected_id
+                    else:
+                        adapter_id = raw_adapter if raw_adapter in adapters else "custom"
                     tab = BridgeTabState(
                         tab_id=raw_tab_id,
                         conn_id=conn_id,
                         title=str(item.get("title") or url)[:120],
                         url=url,
-                        adapter_id=adapter_id if adapter_id in adapters else "custom",
+                        adapter_id=adapter_id,
                         enabled=bool(item.get("enabled", True)),
                         status=str(item.get("status") or "ready"),
                     )
@@ -898,7 +920,8 @@ class WebBridgeManager:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError("Timed out waiting for response from browser tab.")
-                        msg = await asyncio.wait_for(queue.get(), timeout=min(remaining, 45.0))
+                        step_timeout = min(remaining, 32.0 if not accumulated else 45.0)
+                        msg = await asyncio.wait_for(queue.get(), timeout=step_timeout)
                         mtype = str(msg.get("type", ""))
                         if mtype == "prompt_delta":
                             piece = str(msg.get("content") or "")
@@ -965,8 +988,20 @@ class WebBridgeManager:
                             self._record_event("bridge_error", err, ok=False)
                             yield {"type": "error", "message": err}
                             return
+                except asyncio.TimeoutError:
+                    err_msg = (
+                        f"Timed out waiting for a reply from browser tab ({adapter_id}). "
+                        "Make sure the tab is open, signed in, and uses the matching site adapter in the Extension."
+                    )
+                    if tab_state:
+                        tab_state.status = "error"
+                        tab_state.last_error = err_msg
+                    self._record_event("bridge_timeout", err_msg, ok=False)
+                    yield {"type": "error", "message": err_msg}
+                    return
                 except Exception as exc:
-                    err_msg = f"Extension bridge error: {exc}"
+                    detail = str(exc).strip() or type(exc).__name__
+                    err_msg = f"Extension bridge error: {detail}"
                     if tab_state:
                         tab_state.status = "error"
                         tab_state.last_error = err_msg

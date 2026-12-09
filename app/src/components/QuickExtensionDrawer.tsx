@@ -41,6 +41,15 @@ export function QuickExtensionDrawer({
   useEffect(() => {
     if (open) setSubTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if ((bridgeStatus?.bridge_models.length ?? 0) > 0 && !selectedModel.startsWith("bridge/")) {
+      const hasBridge = bridgeStatus?.bridge_models[0];
+      if (hasBridge && !models.some((m) => !m.startsWith("bridge/"))) {
+        setSelectedModel(hasBridge);
+      }
+    }
+  }, [bridgeStatus?.bridge_models.length]);
   const [selectedModel, setSelectedModel] = useState(models[0] || "smart-core");
   const [contextSource, setContextSource] = useState<"auto" | "browser" | "workspace" | "none">("auto");
   const [prompt, setPrompt] = useState("");

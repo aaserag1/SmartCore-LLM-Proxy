@@ -62,6 +62,18 @@ let currentSettings = {
 let activeConversationId = null;
 let currentPageContext = { title: "", url: "", selection: "", page_text: "" };
 let isSending = false;
+let userPickedAdapter = false;
+
+function guessAdapterFromUrl(url) {
+  const lower = (url || "").toLowerCase();
+  if (lower.includes("chat.deepseek.com")) return "deepseek";
+  if (lower.includes("gemini.google.com")) return "gemini";
+  if (lower.includes("chatgpt.com") || lower.includes("chat.openai.com")) return "chatgpt";
+  if (lower.includes("claude.ai")) return "claude";
+  if (lower.includes("chat.qwen.ai")) return "qwen";
+  if (lower.includes("huggingface.co/chat")) return "huggingchat";
+  return "";
+}
 
 const el = (id) => document.getElementById(id);
 
@@ -115,7 +127,11 @@ async function readActiveTabContext() {
   if (!tab?.id) return;
   el("pageTitleText").textContent = tab.title || "Active Tab";
   el("pageUrlText").textContent = tab.url || "";
+  const detected = guessAdapterFromUrl(tab.url || "");
   el("bridgeCurrentTitle").textContent = `${tab.title || "Tab"} — ${tab.url || ""}`;
+  if (!userPickedAdapter) {
+    el("adapterSelect").value = detected;
+  }
 
   if (tab.url && tab.url.startsWith("http")) {
     try {
@@ -175,6 +191,28 @@ function renderAttachedTabs(attachedTabs) {
     const actions = document.createElement("div");
     actions.className = "row-actions";
 
+    const sitePick = document.createElement("select");
+    sitePick.style.padding = "3px 5px";
+    sitePick.style.fontSize = "11px";
+    for (const id of ["gemini", "deepseek", "chatgpt", "claude", "qwen", "huggingchat", "custom"]) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      if (t.adapter_id === id) opt.selected = true;
+      sitePick.appendChild(opt);
+    }
+    sitePick.onchange = async () => {
+      await chrome.runtime.sendMessage({
+        type: "set_tab_attached",
+        tabId: Number(t.tab_id),
+        attached: true,
+        enabled: t.enabled,
+        adapterId: sitePick.value,
+        manualAdapter: true,
+      });
+      await refreshBridgeState();
+    };
+
     const toggleBtn = document.createElement("button");
     toggleBtn.className = "ghost-btn";
     toggleBtn.textContent = t.enabled ? dict.pauseBtn : dict.enableBtn;
@@ -201,7 +239,7 @@ function renderAttachedTabs(attachedTabs) {
       await refreshBridgeState();
     };
 
-    actions.append(toggleBtn, detachBtn);
+    actions.append(sitePick, toggleBtn, detachBtn);
     item.append(info, actions);
     listEl.appendChild(item);
   }
@@ -403,16 +441,26 @@ async function init() {
     }
   };
 
+  el("adapterSelect").onchange = () => {
+    userPickedAdapter = true;
+  };
+
   el("attachCurrentBtn").onclick = async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || !tab.url?.startsWith("http")) return;
+    const picked = el("adapterSelect").value;
+    const detected = guessAdapterFromUrl(tab.url);
+    const chosenAdapter = picked || detected || undefined;
+    const manualAdapter = Boolean(picked && detected && picked !== detected);
     await chrome.runtime.sendMessage({
       type: "set_tab_attached",
       tabId: tab.id,
       attached: true,
       enabled: true,
-      adapterId: el("adapterSelect").value || undefined,
+      adapterId: chosenAdapter,
+      manualAdapter,
     });
+    userPickedAdapter = false;
     await refreshBridgeState();
   };
 
@@ -422,6 +470,20 @@ async function init() {
       void refreshBridgeState();
     }
   });
+
+  if (chrome.tabs?.onActivated) {
+    chrome.tabs.onActivated.addListener(() => {
+      userPickedAdapter = false;
+      void readActiveTabContext();
+    });
+  }
+  if (chrome.tabs?.onUpdated) {
+    chrome.tabs.onUpdated.addListener((_tabId, info) => {
+      if (info.url || info.title || info.status === "complete") {
+        void readActiveTabContext();
+      }
+    });
+  }
 }
 
 void init();

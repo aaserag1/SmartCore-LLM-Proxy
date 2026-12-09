@@ -2,12 +2,12 @@
   const CHALLENGE_PHRASES = [
     "verify you are human",
     "verify that you are human",
-    "just a moment",
     "checking your browser before accessing",
     "human verification",
     "complete the security check",
     "confirm you're not a robot",
     "i am not a robot",
+    "attention required! | cloudflare",
   ];
 
   function isVisible(el) {
@@ -40,6 +40,9 @@
       } catch {}
     }
 
+    if (title.startsWith("just a moment") || (combined.includes("just a moment") && bodyText.length < 700)) {
+      return "Cloudflare challenge detected. Please complete it directly in this browser tab.";
+    }
     for (const phrase of CHALLENGE_PHRASES) {
       if (combined.includes(phrase)) {
         return `Verification check (${phrase}) detected. Complete it manually in this tab and retry.`;
@@ -69,7 +72,11 @@
       try {
         const nodes = Array.from(document.querySelectorAll(sel));
         const texts = nodes
-          .map((el) => (el.innerText || el.textContent || "").trim())
+          .map((el) => {
+            const direct = (el.innerText || el.textContent || "").trim();
+            if (direct) return direct;
+            return el.shadowRoot ? (el.shadowRoot.textContent || "").trim() : "";
+          })
           .filter(Boolean);
         if (texts.length > 0) return texts;
       } catch {}
@@ -80,8 +87,21 @@
   function setNativeInputValue(el, value) {
     el.focus();
     if (el.isContentEditable) {
-      el.textContent = value;
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand("insertText", false, value);
+      } catch {}
+      if (!el.innerText || !el.innerText.includes(value.slice(0, 12))) {
+        el.textContent = value;
+      }
       el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
       return;
     }
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -125,11 +145,18 @@
     const baselineLast = baseline[baseline.length - 1] || "";
 
     setNativeInputValue(inputEl, prompt);
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 350));
 
     const sendBtn = queryFirstVisible(adapter?.send_selectors || []);
-    if (sendBtn && !sendBtn.disabled) {
+    if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
       sendBtn.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const stillHasText = inputEl.isContentEditable
+        ? (inputEl.innerText || "").trim().length > 0
+        : (inputEl.value || "").trim().length > 0;
+      if (stillHasText && adapter?.submit_on_enter !== false) {
+        triggerEnter(inputEl);
+      }
     } else if (adapter?.submit_on_enter !== false) {
       triggerEnter(inputEl);
     } else {
@@ -140,10 +167,21 @@
     let emitted = "";
     let stableTicks = 0;
     const startedAt = Date.now();
+    const firstByteMaxMs = 28000;
     const maxWaitMs = 120000;
 
     const timer = setInterval(() => {
-      if (Date.now() - startedAt > maxWaitMs) {
+      const elapsed = Date.now() - startedAt;
+      if (!emitted && elapsed > firstByteMaxMs) {
+        clearInterval(timer);
+        send({
+          type: "prompt_error",
+          message:
+            "No response appeared in the browser tab within 28s. Make sure the correct site adapter (e.g. gemini / deepseek) is selected and you are signed in.",
+        });
+        return;
+      }
+      if (elapsed > maxWaitMs) {
         clearInterval(timer);
         if (emitted) {
           send({ type: "prompt_done", content: emitted });
@@ -178,7 +216,7 @@
         }
       } else if (emitted && !generating) {
         stableTicks += 1;
-        if (stableTicks >= 5) {
+        if (stableTicks >= 6) {
           clearInterval(timer);
           send({ type: "prompt_done", content: emitted });
         }

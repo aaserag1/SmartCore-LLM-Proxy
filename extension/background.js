@@ -46,11 +46,19 @@ async function collectAttachedTabsPayload() {
     const key = String(tab.id);
     const meta = attached[key];
     if (!meta) continue;
+    const detected = detectSiteId(tab.url);
+    const adapterId =
+      meta.manualAdapter && meta.adapterId
+        ? meta.adapterId
+        : detected !== "custom"
+        ? detected
+        : meta.adapterId || "custom";
     result.push({
       tab_id: key,
       title: tab.title || tab.url,
       url: tab.url,
-      adapter_id: meta.adapterId || detectSiteId(tab.url),
+      adapter_id: adapterId,
+      manual_adapter: Boolean(meta.manualAdapter),
       enabled: meta.enabled !== false,
       status: "ready",
     });
@@ -259,6 +267,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   ) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(message));
+    } else {
+      void connectWebSocket().then(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(message));
+        }
+      });
     }
     return false;
   }
@@ -287,6 +301,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         attached[key] = {
           enabled: message.enabled !== false,
           adapterId: message.adapterId || undefined,
+          manualAdapter: Boolean(message.manualAdapter),
         };
       } else {
         delete attached[key];

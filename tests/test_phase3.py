@@ -21,6 +21,7 @@ import studio_api  # noqa: E402
 from web_bridge import (  # noqa: E402
     BridgeConfigStore,
     DEFAULT_WEB_ADAPTERS,
+    WebBridgeManager,
     detect_human_gate,
     detect_site_adapter_id,
     format_messages_for_web_chat,
@@ -57,12 +58,21 @@ class WebBridgeUnitTests(unittest.TestCase):
         ok, reason = detect_human_gate(
             title="DeepSeek - Into the Unknown",
             url="https://chat.deepseek.com",
-            body_text="How can I help you today?",
+            body_text="Sure! Wait " + ("word " * 180) + "just a moment while I explain Cloudflare DNS.",
             has_password_input=False,
             challenge_markers=[],
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "")
+
+        cf_blocked, _ = detect_human_gate(
+            title="Just a moment...",
+            url="https://chat.deepseek.com",
+            body_text="Checking security...",
+            has_password_input=False,
+            challenge_markers=[],
+        )
+        self.assertTrue(cf_blocked)
 
     def test_format_messages_for_web_chat(self) -> None:
         msgs = [
@@ -110,6 +120,42 @@ class WebBridgeUnitTests(unittest.TestCase):
             )
             self.assertIn("local_chat", adapters)
             self.assertEqual(adapters["local_chat"]["input_selectors"], ["#prompt"])
+
+    def test_register_tabs_auto_corrects_stale_adapter_unless_manual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = WebBridgeManager(
+                browser_manager=BrowserSessionManager(media_dir=root, profile_dir=root / "profile"),
+                config_path=root / "bridge_config.json",
+                project_root=root,
+            )
+            mgr.handle_ws_message(
+                "c1",
+                {
+                    "type": "register_tabs",
+                    "tabs": [
+                        {
+                            "tab_id": "10",
+                            "title": "Google Gemini",
+                            "url": "https://gemini.google.com/app",
+                            "adapter_id": "deepseek",
+                            "manual_adapter": False,
+                            "enabled": True,
+                        },
+                        {
+                            "tab_id": "11",
+                            "title": "Custom Locked",
+                            "url": "https://gemini.google.com/app",
+                            "adapter_id": "custom",
+                            "manual_adapter": True,
+                            "enabled": True,
+                        },
+                    ],
+                },
+            )
+            targets = {t["id"]: t for t in mgr.list_targets()}
+            self.assertEqual(targets["ext:10"]["adapter_id"], "gemini")
+            self.assertEqual(targets["ext:11"]["adapter_id"], "custom")
 
 
 class PlaywrightPersistentWebChatTests(unittest.TestCase):
