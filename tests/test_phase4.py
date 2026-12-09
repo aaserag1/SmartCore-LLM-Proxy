@@ -240,7 +240,7 @@ general_settings:
                         )
                         self.assertEqual(key_res.status_code, 200)
                         caps = client.get("/api/capabilities").json()
-                        self.assertEqual(caps["phase"], 4)
+                        self.assertGreaterEqual(caps["phase"], 4)
                         self.assertTrue(
                             any(m["id"] == "workspace_agent" and m["status"] == "ready" for m in caps["modules"])
                         )

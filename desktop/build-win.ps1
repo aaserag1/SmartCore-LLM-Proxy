@@ -39,6 +39,7 @@ try {
         --hidden-import start_proxy `
         --hidden-import web_bridge `
         --hidden-import workspace_agent `
+        --hidden-import computer_agent `
         --hidden-import websockets `
         --hidden-import playwright `
         --hidden-import playwright.async_api `

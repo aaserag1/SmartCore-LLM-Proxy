@@ -258,7 +258,14 @@ export function DashboardView({
           <Zap className="h-3.5 w-3.5 text-emerald-400" />
           <span>{t.quickActionsDock}</span>
         </div>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+          <QuickActionCard
+            icon={<Terminal className="h-5 w-5 text-emerald-300" />}
+            title={t.navComputer}
+            subtitle="Apps · Terminal · Screen"
+            accent="hover:border-emerald-500/40"
+            onClick={() => onNavigateTab("computer")}
+          />
           <QuickActionCard
             icon={<FolderOpen className="h-5 w-5 text-emerald-300" />}
             title={t.openFolderChat}

@@ -42,6 +42,16 @@ from workspace_agent import (  # noqa: E402
     run_workspace_chat_turn,
     validate_workspace_root,
 )
+from computer_agent import (  # noqa: E402
+    QUICK_APPS,
+    ComputerUseManager,
+    capture_screen,
+    get_computer_state_path,
+    get_system_info,
+    list_os_directory,
+    list_processes,
+    run_computer_chat_turn,
+)
 from chat_engine import ChatStore, stream_chat_completion  # noqa: E402
 from check_config import (  # noqa: E402
     collect_environment_references,
@@ -138,6 +148,7 @@ class ChatMessageBody(BaseModel):
     temperature: float = 0.7
     stream: bool = True
     use_browser: bool = False
+    use_computer: bool = False
     workspace_root: str | None = None
     allow_workspace_mutations: bool = True
 
@@ -229,6 +240,31 @@ class BridgeCompanionBody(BaseModel):
 
 class WorkspaceOpenBody(BaseModel):
     path: str
+
+
+class ComputerTerminalBody(BaseModel):
+    command: str
+    cwd: str | None = None
+    timeout_s: int = 25
+
+
+class ComputerLaunchBody(BaseModel):
+    app: str | None = None
+    path: str | None = None
+    url: str | None = None
+
+
+class ComputerMouseBody(BaseModel):
+    action: str = "click"
+    x: int = 0
+    y: int = 0
+    button: str = "left"
+    scroll_delta: int = 0
+
+
+class ComputerKeyboardBody(BaseModel):
+    text: str | None = None
+    keys: str | None = None
 
 
 def _effective_env(env_path: Path) -> dict[str, str]:
@@ -578,6 +614,7 @@ def create_app(
     settings_path: Path | None = None,
     bridge_config_path: Path | None = None,
     workspace_state_path: Path | None = None,
+    computer_state_path: Path | None = None,
     dist_dir: Path | None = None,
 ) -> Any:
     """Create the FastAPI application for SmartCore Studio."""
@@ -607,6 +644,10 @@ def create_app(
     )
     workspace_manager = WorkspaceManager(
         state_path=workspace_state_path or get_workspace_state_path(project_root)
+    )
+    computer_manager = ComputerUseManager(
+        state_path=computer_state_path or get_computer_state_path(project_root),
+        media_root=media_root,
     )
     background_tasks: set[asyncio.Task[Any]] = set()
     gateway = GatewayProcessManager(
@@ -747,12 +788,13 @@ def create_app(
     @app.get("/api/capabilities")
     def api_capabilities() -> dict[str, Any]:
         return {
-            "phase": 4,
+            "phase": 5,
             "modules": [
                 {"id": "gateway", "name": "LiteLLM OpenAI Gateway", "status": "ready"},
                 {"id": "multi_key", "name": "Multi-Key Pool & Auto Fallback", "status": "ready"},
                 {"id": "chat", "name": "Built-in Multi-Model Chat", "status": "ready"},
                 {"id": "workspace_agent", "name": "Local Workspace Folder & Approval Agent", "status": "ready"},
+                {"id": "computer_use", "name": "Computer Use, Terminal & App Control", "status": "ready"},
                 {"id": "integrations", "name": "IDE & Client Integrations", "status": "ready"},
                 {"id": "browser_agent", "name": "Browser Automation (Playwright)", "status": "ready"},
                 {"id": "web_bridge", "name": "Web Chat Bridge & Extension", "status": "ready"},
@@ -1176,6 +1218,39 @@ def create_app(
                     yield {"type": "error", "message": str(exc)}
                 return
 
+            if text.startswith("/pc ") or body.use_computer:
+                ws_root = None
+                if body.workspace_root and body.workspace_root.strip():
+                    try:
+                        ws_root = validate_workspace_root(body.workspace_root)
+                    except ValueError as exc:
+                        yield {"type": "error", "message": str(exc)}
+                        return
+                pc_history = list(history)
+                if text.startswith("/pc "):
+                    pc_history[-1] = {"role": "user", "content": text[4:].strip() or text}
+                async for event in run_computer_chat_turn(
+                    computer_manager=computer_manager,
+                    conversation_id=conv_id,
+                    history=pc_history,
+                    media_root=media_root,
+                    allow_mutations=bool(body.allow_workspace_mutations),
+                    workspace_manager=workspace_manager,
+                    workspace_root=ws_root,
+                    llm_runner=lambda step_msgs: _route_chat_turn(
+                        requested_model=body.model,
+                        messages=step_msgs,
+                        env_map=env_map,
+                        gateway_base=gateway_base,
+                        master_key=master_key,
+                        preferred_provider=body.preferred_provider,
+                        preferred_key_index=body.preferred_key_index,
+                        temperature=0.2,
+                    ),
+                ):
+                    yield event
+                return
+
             if body.workspace_root and body.workspace_root.strip():
                 try:
                     ws_root = validate_workspace_root(body.workspace_root)
@@ -1386,7 +1461,7 @@ def create_app(
 
     @app.get("/api/media/files/{folder}/{filename}")
     def api_serve_media_file(folder: str, filename: str) -> FileResponse:
-        if folder not in ("browser", "images", "videos"):
+        if folder not in ("browser", "computer", "images", "videos"):
             raise HTTPException(status_code=404, detail="Unknown media folder.")
         if Path(filename).name != filename or filename in ("", ".", ".."):
             raise HTTPException(status_code=400, detail="Invalid filename.")
@@ -1646,6 +1721,114 @@ def create_app(
     def api_workspace_reject(action_id: str) -> dict[str, Any]:
         try:
             return workspace_manager.reject_action(action_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Phase 5: Local OS, Terminal & Computer Use Control ---
+
+    @app.get("/api/computer/status")
+    async def api_computer_status() -> dict[str, Any]:
+        sys_info, processes = await asyncio.gather(
+            asyncio.to_thread(get_system_info),
+            asyncio.to_thread(list_processes, 25),
+        )
+        comp_dir = media_root / "computer"
+        last_snap = ""
+        if comp_dir.is_dir():
+            snaps = sorted(comp_dir.glob("screen_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if snaps:
+                last_snap = f"/api/media/files/computer/{snaps[0].name}"
+        return {
+            "system": sys_info,
+            "processes": processes,
+            "quick_apps": list(QUICK_APPS.values()),
+            "actions": computer_manager.list_actions(limit=30),
+            "last_screenshot_url": last_snap,
+        }
+
+    @app.get("/api/computer/dir")
+    async def api_computer_dir(path: str | None = None) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(list_os_directory, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/computer/screenshot")
+    async def api_computer_screenshot() -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(capture_screen, media_root)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/computer/terminal")
+    async def api_computer_terminal(body: ComputerTerminalBody) -> dict[str, Any]:
+        try:
+            return await computer_manager.execute_direct(
+                tool_name="run_terminal",
+                args={
+                    "command": body.command,
+                    "cwd": body.cwd,
+                    "timeout_s": body.timeout_s,
+                },
+                reason="Direct Computer Console terminal execution",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/computer/launch")
+    async def api_computer_launch(body: ComputerLaunchBody) -> dict[str, Any]:
+        try:
+            return await computer_manager.execute_direct(
+                tool_name="open_app",
+                args={"app": body.app, "path": body.path, "url": body.url},
+                reason="Direct Computer Console app/target launch",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/computer/mouse")
+    async def api_computer_mouse(body: ComputerMouseBody) -> dict[str, Any]:
+        try:
+            return await computer_manager.execute_direct(
+                tool_name="mouse_action",
+                args={
+                    "action": body.action,
+                    "x": body.x,
+                    "y": body.y,
+                    "button": body.button,
+                    "scroll_delta": body.scroll_delta,
+                },
+                reason="Direct Computer Console pointer control",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/computer/keyboard")
+    async def api_computer_keyboard(body: ComputerKeyboardBody) -> dict[str, Any]:
+        try:
+            return await computer_manager.execute_direct(
+                tool_name="keyboard_action",
+                args={"text": body.text, "keys": body.keys},
+                reason="Direct Computer Console keyboard input",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/computer/actions")
+    def api_computer_actions(conversation_id: str | None = None) -> dict[str, Any]:
+        return {"actions": computer_manager.list_actions(conversation_id=conversation_id)}
+
+    @app.post("/api/computer/actions/{action_id}/approve")
+    async def api_computer_approve(action_id: str) -> dict[str, Any]:
+        try:
+            return await computer_manager.approve_action(action_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/computer/actions/{action_id}/reject")
+    def api_computer_reject(action_id: str) -> dict[str, Any]:
+        try:
+            return computer_manager.reject_action(action_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

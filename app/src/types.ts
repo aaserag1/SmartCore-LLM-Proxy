@@ -3,6 +3,7 @@ export type Language = "ar" | "en";
 export type TabId =
   | "dashboard"
   | "chat"
+  | "computer"
   | "browser"
   | "bridge"
   | "images"
@@ -311,15 +312,77 @@ export interface WorkspaceFileReadResponse {
 
 export interface WorkspaceAction {
   id: string;
+  scope?: "workspace" | "computer";
   conversation_id: string;
   workspace_root: string;
-  tool: "write_file" | "edit_file" | "run_command";
+  tool:
+    | "write_file"
+    | "edit_file"
+    | "run_command"
+    | "run_terminal"
+    | "open_app"
+    | "mouse_action"
+    | "keyboard_action";
   args: Record<string, unknown>;
   reason: string;
   preview: string;
+  risk_level?: "normal" | "high" | string;
   status: "pending" | "executed" | "rejected" | "failed";
   output: string;
   error: string;
+  screenshot_url?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ComputerSystemInfo {
+  os: string;
+  os_release: string;
+  machine: string;
+  hostname: string;
+  cpu_count: number;
+  total_ram_mb: number | null;
+  available_ram_mb: number | null;
+  cwd: string;
+  user_dirs: Record<string, string>;
+  drives: Array<{ mount: string; total_gb: number; free_gb: number }>;
+  tools: string[];
+}
+
+export interface ComputerProcess {
+  name: string;
+  pid: number;
+  session: string;
+  memory_mb: number;
+}
+
+export interface ComputerQuickApp {
+  id: string;
+  name: string;
+  command: string;
+  description: string;
+}
+
+export interface ComputerDirResponse {
+  root: string;
+  entries: Array<{ name: string; path: string; kind: "dir" | "file"; size: number }>;
+  truncated: boolean;
+}
+
+export interface ComputerScreenshotResponse {
+  file_name: string;
+  file_url: string;
+  width: number;
+  height: number;
+  origin_x: number;
+  origin_y: number;
+  created_at: string;
+}
+
+export interface ComputerStatusResponse {
+  system: ComputerSystemInfo;
+  processes: ComputerProcess[];
+  quick_apps: ComputerQuickApp[];
+  actions: WorkspaceAction[];
+  last_screenshot_url: string;
 }

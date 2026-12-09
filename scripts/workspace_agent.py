@@ -521,7 +521,12 @@ class WorkspaceManager:
         return dict(action)
 
 
-def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
+def parse_tool_json(raw_text: str) -> dict[str, Any]:
+    """Extract a balanced JSON tool directive from noisy model output.
+
+    Prioritizes actionable tool calls over ``done`` if both appear in the same
+    captured web response.
+    """
     cleaned = raw_text.strip()
     decoder = json.JSONDecoder()
     idx = 0
@@ -533,14 +538,18 @@ def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
         try:
             obj, end_idx = decoder.raw_decode(cleaned, start)
             if isinstance(obj, dict) and ("tool" in obj or "answer" in obj):
-                best_dict = obj
                 if str(obj.get("tool", "")).lower() != "done":
                     return obj
-                return obj
+                if best_dict is None:
+                    best_dict = obj
             idx = end_idx
         except json.JSONDecodeError:
             idx = start + 1
     return best_dict or {"tool": "done", "answer": raw_text.strip()}
+
+
+def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
+    return parse_tool_json(raw_text)
 
 
 def _extract_mentioned_files(root: Path, prompt_text: str) -> list[dict[str, Any]]:

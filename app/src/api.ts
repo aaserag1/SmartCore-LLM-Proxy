@@ -4,6 +4,9 @@ import type {
   BrowserState,
   BrowserTaskResult,
   CapabilityModule,
+  ComputerDirResponse,
+  ComputerScreenshotResponse,
+  ComputerStatusResponse,
   ConversationDetail,
   ConversationSummary,
   DoctorCheck,
@@ -148,6 +151,7 @@ export const api = {
       preferred_key_index?: number | null;
       temperature?: number;
       use_browser?: boolean;
+      use_computer?: boolean;
       workspace_root?: string | null;
       allow_workspace_mutations?: boolean;
     },
@@ -353,6 +357,56 @@ export const api = {
   rejectWorkspaceAction: (actionId: string) =>
     requestJson<WorkspaceAction>(
       `/api/workspace/actions/${encodeURIComponent(actionId)}/reject`,
+      { method: "POST" }
+    ),
+
+  computerStatus: () => requestJson<ComputerStatusResponse>("/api/computer/status"),
+  computerDir: (path?: string) =>
+    requestJson<ComputerDirResponse>(
+      path ? `/api/computer/dir?path=${encodeURIComponent(path)}` : "/api/computer/dir"
+    ),
+  captureScreen: () =>
+    requestJson<ComputerScreenshotResponse>("/api/computer/screenshot", { method: "POST" }),
+  runComputerTerminal: (body: { command: string; cwd?: string | null; timeout_s?: number }) =>
+    requestJson<WorkspaceAction>("/api/computer/terminal", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  launchComputerTarget: (body: { app?: string | null; path?: string | null; url?: string | null }) =>
+    requestJson<WorkspaceAction>("/api/computer/launch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  computerMouse: (body: {
+    action: string;
+    x: number;
+    y: number;
+    button?: string;
+    scroll_delta?: number;
+  }) =>
+    requestJson<WorkspaceAction>("/api/computer/mouse", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  computerKeyboard: (body: { text?: string | null; keys?: string | null }) =>
+    requestJson<WorkspaceAction>("/api/computer/keyboard", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listComputerActions: (conversationId?: string) =>
+    requestJson<{ actions: WorkspaceAction[] }>(
+      conversationId
+        ? `/api/computer/actions?conversation_id=${encodeURIComponent(conversationId)}`
+        : "/api/computer/actions"
+    ),
+  approveComputerAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(
+      `/api/computer/actions/${encodeURIComponent(actionId)}/approve`,
+      { method: "POST" }
+    ),
+  rejectComputerAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(
+      `/api/computer/actions/${encodeURIComponent(actionId)}/reject`,
       { method: "POST" }
     ),
 };

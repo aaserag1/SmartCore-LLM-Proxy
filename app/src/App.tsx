@@ -8,6 +8,7 @@ import {
   KeyRound,
   LayoutDashboard,
   MessageSquare,
+  Monitor,
   Plug,
   Puzzle,
   Radio,
@@ -18,6 +19,7 @@ import {
 import { api } from "./api";
 import { BrowserView } from "./components/BrowserView";
 import { ChatView } from "./components/ChatView";
+import { ComputerUseView } from "./components/ComputerUseView";
 import { DashboardView } from "./components/DashboardView";
 import { IntegrationsView } from "./components/IntegrationsView";
 import { KeyVaultView } from "./components/KeyVaultView";
@@ -193,6 +195,7 @@ export function App() {
       icon: MessageSquare,
       badge: activeWorkspace ? activeWorkspace.name : undefined,
     },
+    { id: "computer", label: t.navComputer, icon: Monitor },
     { id: "browser", label: t.navBrowser, icon: Globe },
     {
       id: "bridge",
@@ -364,6 +367,13 @@ export function App() {
               onAttachWorkspace={handleAttachWorkspace}
               onClearWorkspace={() => setActiveWorkspace(null)}
               onStatsRefresh={() => void api.getStats().then(setStats)}
+            />
+          )}
+
+          {tab === "computer" && (
+            <ComputerUseView
+              t={t}
+              onOpenFolderInChat={(p) => void handleOpenFolderFromDashboard(p)}
             />
           )}
 

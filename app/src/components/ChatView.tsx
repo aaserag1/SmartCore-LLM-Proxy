@@ -9,6 +9,7 @@ import {
   Globe,
   KeyRound,
   MessageSquarePlus,
+  Monitor,
   Send,
   ShieldAlert,
   Sparkles,
@@ -58,6 +59,7 @@ export function ChatView({
   const [preferredProvider, setPreferredProvider] = useState<string>("");
   const [preferredKeyIndex, setPreferredKeyIndex] = useState<number | null>(null);
   const [useBrowser, setUseBrowser] = useState(false);
+  const [useComputer, setUseComputer] = useState(false);
   const [allowMutations, setAllowMutations] = useState(true);
   const [showExplorer, setShowExplorer] = useState(true);
   const [showPathModal, setShowPathModal] = useState(false);
@@ -78,9 +80,12 @@ export function ChatView({
   const loadActions = async (convId?: string) => {
     if (!convId) return;
     try {
-      const res = await api.listWorkspaceActions(convId);
+      const [wsRes, pcRes] = await Promise.all([
+        api.listWorkspaceActions(convId).catch(() => ({ actions: [] })),
+        api.listComputerActions(convId).catch(() => ({ actions: [] })),
+      ]);
       const next: Record<string, WorkspaceAction> = {};
-      for (const act of res.actions) {
+      for (const act of [...wsRes.actions, ...pcRes.actions]) {
         next[act.id] = act;
       }
       setActionsMap(next);
@@ -176,11 +181,18 @@ export function ChatView({
     }
   };
 
+  const isComputerAction = (actionId: string) => {
+    const act = actionsMap[actionId];
+    return act?.scope === "computer" || actionId.startsWith("pc_");
+  };
+
   const handleApproveAction = async (actionId: string) => {
     setBusyActionId(actionId);
     setError(null);
     try {
-      const updated = await api.approveWorkspaceAction(actionId);
+      const updated = isComputerAction(actionId)
+        ? await api.approveComputerAction(actionId)
+        : await api.approveWorkspaceAction(actionId);
       setActionsMap((prev) => ({ ...prev, [updated.id]: updated }));
       if (activeWorkspace?.root) {
         await onAttachWorkspace(activeWorkspace.root);
@@ -196,7 +208,9 @@ export function ChatView({
     setBusyActionId(actionId);
     setError(null);
     try {
-      const updated = await api.rejectWorkspaceAction(actionId);
+      const updated = isComputerAction(actionId)
+        ? await api.rejectComputerAction(actionId)
+        : await api.rejectWorkspaceAction(actionId);
       setActionsMap((prev) => ({ ...prev, [updated.id]: updated }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to reject action.");
@@ -278,6 +292,7 @@ export function ChatView({
           preferred_provider: preferredProvider || null,
           preferred_key_index: preferredKeyIndex,
           use_browser: useBrowser,
+          use_computer: useComputer,
           workspace_root: activeWorkspace?.root || null,
           allow_workspace_mutations: allowMutations,
         },
@@ -555,17 +570,36 @@ export function ChatView({
             </div>
           )}
 
-          <button
-            onClick={() => setUseBrowser((v) => !v)}
-            className={`ms-auto inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
-              useBrowser
-                ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-300"
-                : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Globe className="h-3.5 w-3.5" />
-            {t.useBrowserTool}
-          </button>
+          <div className="ms-auto flex items-center gap-1.5">
+            <button
+              onClick={() => {
+                setUseComputer((v) => !v);
+                if (!useComputer) setUseBrowser(false);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
+                useComputer
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              {t.useComputerTool}
+            </button>
+            <button
+              onClick={() => {
+                setUseBrowser((v) => !v);
+                if (!useBrowser) setUseComputer(false);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
+                useBrowser
+                  ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-300"
+                  : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              {t.useBrowserTool}
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4">
@@ -591,6 +625,11 @@ export function ChatView({
                   busyActionId={busyActionId}
                   onApprove={(id) => void handleApproveAction(id)}
                   onReject={(id) => void handleRejectAction(id)}
+                  onContinueWithResult={(act) =>
+                    setInput(
+                      `Action ${act.tool} (${act.status}) result:\n${(act.output || act.error).slice(0, 1200)}\n\nContinue with next step:`
+                    )
+                  }
                 />
               ))}
               {(streamingText || streamingTrace.length > 0 || streamingPending.length > 0) && (
@@ -618,6 +657,11 @@ export function ChatView({
                   busyActionId={busyActionId}
                   onApprove={(id) => void handleApproveAction(id)}
                   onReject={(id) => void handleRejectAction(id)}
+                  onContinueWithResult={(act) =>
+                    setInput(
+                      `Action ${act.tool} (${act.status}) result:\n${(act.output || act.error).slice(0, 1200)}\n\nContinue with next step:`
+                    )
+                  }
                 />
               )}
             </>
@@ -761,7 +805,7 @@ export function ChatView({
 }
 
 function renderSafeContent(content: string) {
-  const regex = /!\[([^\]]*)\]\((\/api\/media\/files\/(?:browser|images|videos)\/[A-Za-z0-9_.\-]+)\)/g;
+  const regex = /!\[([^\]]*)\]\((\/api\/media\/files\/(?:browser|computer|images|videos)\/[A-Za-z0-9_.\-]+)\)/g;
   const parts: Array<{ kind: "text"; text: string } | { kind: "image"; alt: string; url: string }> = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -798,6 +842,7 @@ function MessageBubble({
   busyActionId,
   onApprove,
   onReject,
+  onContinueWithResult,
 }: {
   message: ChatMessage;
   t: Record<string, string>;
@@ -805,6 +850,7 @@ function MessageBubble({
   busyActionId: string | null;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
+  onContinueWithResult: (act: WorkspaceAction) => void;
 }) {
   const isUser = message.role === "user";
   const toolTrace = message.meta?.tool_trace ?? [];
@@ -849,16 +895,23 @@ function MessageBubble({
                 >
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
-                      {act.tool === "run_command" ? (
+                      {act.tool === "run_command" || act.tool === "run_terminal" ? (
                         <Terminal className="h-3.5 w-3.5" />
                       ) : (
                         <ShieldAlert className="h-3.5 w-3.5" />
                       )}
                       {act.status === "pending" ? t.pendingApprovalTitle : `${act.tool} (${act.status})`}
                     </span>
-                    <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                      {act.tool}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {act.risk_level === "high" && (
+                        <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
+                          {t.highRiskBadge}
+                        </span>
+                      )}
+                      <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                        {act.tool}
+                      </span>
+                    </div>
                   </div>
 
                   <pre
@@ -902,12 +955,20 @@ function MessageBubble({
                         Status: {act.status}
                       </div>
                       {(act.output || act.error) && (
-                        <pre
-                          dir="ltr"
-                          className="max-h-36 overflow-auto rounded-lg border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-slate-300"
-                        >
-                          {act.output || act.error}
-                        </pre>
+                        <>
+                          <pre
+                            dir="ltr"
+                            className="max-h-36 overflow-auto rounded-lg border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-slate-300"
+                          >
+                            {act.output || act.error}
+                          </pre>
+                          <button
+                            onClick={() => onContinueWithResult(act)}
+                            className="mt-1 inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20"
+                          >
+                            {t.continueWithResultBtn}
+                          </button>
+                        </>
                       )}
                     </div>
                   )}
