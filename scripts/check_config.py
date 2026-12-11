@@ -141,6 +141,48 @@ def ensure_env_file(
     }
 
 
+def update_env_variables(
+    env_path: Path,
+    updates: Mapping[str, str | None],
+    example_path: Path | None = None,
+) -> dict[str, str]:
+    """Update or remove KEY=VALUE entries in a .env file while preserving comments."""
+    if env_path.is_file():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    elif example_path and example_path.is_file():
+        lines = example_path.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = DEFAULT_ENV_TEMPLATE.splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            is_export = stripped.startswith("export ")
+            raw_pair = stripped[7:].lstrip() if is_export else stripped
+            key_name = raw_pair.split("=", 1)[0].strip()
+            if key_name in remaining:
+                new_val = remaining.pop(key_name)
+                if new_val is not None:
+                    prefix = "export " if is_export else ""
+                    new_lines.append(f"{prefix}{key_name}={new_val}")
+                continue
+        new_lines.append(line)
+
+    for key_name, new_val in remaining.items():
+        if new_val is None:
+            continue
+        if new_lines and new_lines[-1] != "":
+            new_lines.append("")
+        new_lines.append(f"{key_name}={new_val}")
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return parse_env_file(env_path)
+
+
 def split_key_values(raw: str) -> list[str]:
     """Split single or comma/newline/semicolon-delimited API keys."""
     keys: list[str] = []

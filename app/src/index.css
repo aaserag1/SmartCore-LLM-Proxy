@@ -1,0 +1,322 @@
+@import "tailwindcss";
+
+/*
+ * SmartCore Studio design tokens.
+ *
+ * Direction: calm, neutral, single accent (Linear/Vercel style). Surfaces are
+ * separated by 1px hairlines and small lightness steps, not by glows/gradients.
+ *
+ * Use the semantic utilities in new code:
+ *   bg-canvas / bg-surface / bg-surface-2 / bg-surface-3
+ *   border-line / border-line-strong
+ *   text-fg / text-fg-muted / text-fg-subtle
+ *   accent, success, warning, danger, info (bg-*, text-*, border-*)
+ *
+ * The slate palette is remapped to the same neutral ramp so screens that still
+ * use slate-* utilities stay visually consistent until they are migrated.
+ */
+@theme {
+  --font-sans: "Inter Variable", "IBM Plex Sans Arabic", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Code", Consolas, monospace;
+
+  --color-canvas: #0b0c0e;
+  --color-surface: #111214;
+  --color-surface-2: #17181b;
+  --color-surface-3: #1f2024;
+  --color-line: rgb(255 255 255 / 0.07);
+  --color-line-strong: rgb(255 255 255 / 0.12);
+
+  --color-fg: #f3f4f6;
+  --color-fg-muted: #b0b3bd;
+  --color-fg-subtle: #9296a3;
+
+  --color-accent: #3ecf8e;
+  --color-accent-hover: #5ad9a0;
+  --color-accent-fg: #06150e;
+  --color-accent-soft: rgb(62 207 142 / 0.12);
+
+  --color-success: #3ecf8e;
+  --color-warning: #f5a524;
+  --color-danger: #f0616d;
+  --color-info: #5fa8ff;
+
+  /* Neutral ramp replacing the blue-tinted default slate. */
+  --color-slate-50: #f7f7f8;
+  --color-slate-100: #ededef;
+  --color-slate-200: #d9dadd;
+  --color-slate-300: #b9bbc0;
+  --color-slate-400: #a0a1a8;
+  --color-slate-500: #74767e;
+  --color-slate-600: #55575e;
+  --color-slate-700: #3a3c41;
+  --color-slate-800: #26272b;
+  --color-slate-900: #17181b;
+  --color-slate-950: #0e0f11;
+
+  --radius-card: 0.875rem;
+}
+
+:root {
+  color-scheme: dark;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* Legacy aliases still referenced by older components. */
+  --canvas: var(--color-canvas);
+  --surface: var(--color-surface);
+  --surface-raised: var(--color-surface-2);
+  --stroke: var(--color-line);
+  --text-muted: var(--color-fg-muted);
+  --accent: var(--color-accent);
+}
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(255 255 255 / 0.14) transparent;
+  }
+
+  html {
+    min-width: 320px;
+    background: var(--color-canvas);
+  }
+
+  body {
+    min-width: 320px;
+    min-height: 100vh;
+    margin: 0;
+    background-color: var(--color-canvas);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    font-feature-settings: "cv11", "ss01";
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  /* Arabic reads better slightly larger and with more leading. */
+  [dir="rtl"] body {
+    line-height: 1.6;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  :where(button, a, input, textarea, select, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    color: var(--color-fg);
+    background: rgb(62 207 142 / 0.28);
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+}
+
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* App canvas: flat. (Previously radial glows.) */
+.bg-command-surface {
+  background-color: var(--color-canvas);
+}
+
+/* Legacy card class, now a flat hairline surface matching <Card>. */
+.glass-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.02) inset;
+}
+
+.app-sidebar {
+  background: var(--color-canvas);
+  border-color: var(--color-line);
+}
+
+.app-topbar {
+  background: rgb(11 12 14 / 0.85);
+  border-color: var(--color-line);
+  backdrop-filter: blur(12px);
+}
+
+.nav-link {
+  position: relative;
+  min-height: 34px;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.nav-link-active {
+  color: var(--color-fg);
+  background: var(--color-surface-2);
+}
+
+.nav-link-active::before {
+  content: "";
+  position: absolute;
+  inset-block: 8px;
+  inset-inline-start: -8px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--color-accent);
+}
+
+.studio-welcome {
+  background: radial-gradient(ellipse at 100% 0, rgb(62 207 142 / 0.17), transparent 62%), var(--color-surface);
+}
+
+[dir="rtl"] .studio-welcome {
+  background: radial-gradient(ellipse at 0 0, rgb(62 207 142 / 0.17), transparent 62%), var(--color-surface);
+}
+
+.studio-recent-row {
+  display: flex;
+  width: 100%;
+  min-height: 3.5rem;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem 0.9rem;
+  text-align: start;
+  transition: background-color 120ms ease;
+}
+
+.studio-recent-row:hover { background: var(--color-surface-2); }
+.studio-recent-row:focus-visible { outline-offset: -2px; }
+
+.studio-recent-icon,
+.chat-welcome-icon {
+  border: 1px solid rgb(62 207 142 / 0.23);
+  background: var(--color-accent-soft);
+}
+
+.studio-recent-icon {
+  display: grid;
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  place-items: center;
+  border-radius: 0.65rem;
+  color: var(--color-accent);
+}
+
+.chat-user-bubble {
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface-2);
+  overflow-wrap: anywhere;
+}
+
+.chat-composer:focus-within {
+  border-color: rgb(62 207 142 / 0.55);
+  box-shadow: 0 0 0 3px rgb(62 207 142 / 0.1);
+}
+
+/* ── Chat message typography ─────────────────────────────────────────── */
+.chat-prose {
+  font-size: 15.5px;
+  line-height: 1.8;
+  color: var(--color-fg);
+  overflow-wrap: anywhere;
+}
+.chat-prose > :first-child { margin-top: 0; }
+.chat-prose > :last-child { margin-bottom: 0; }
+.chat-prose p { margin: 0.6em 0; }
+.chat-prose h1, .chat-prose h2, .chat-prose h3, .chat-prose h4 {
+  margin: 1.3em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+.chat-prose h1 { font-size: 1.3em; }
+.chat-prose h2 { font-size: 1.15em; }
+.chat-prose h3 { font-size: 1.05em; }
+.chat-prose ul, .chat-prose ol { margin: 0.6em 0; padding-inline-start: 1.4em; }
+.chat-prose ul { list-style: disc; }
+.chat-prose ol { list-style: decimal; }
+.chat-prose li { margin: 0.25em 0; }
+.chat-prose li::marker { color: var(--color-fg-subtle); }
+.chat-prose blockquote {
+  margin: 0.8em 0;
+  padding-inline-start: 0.9em;
+  border-inline-start: 2px solid var(--color-line-strong);
+  color: var(--color-fg-muted);
+}
+.chat-prose hr { margin: 1.2em 0; border-color: var(--color-line); }
+.chat-prose strong { font-weight: 600; color: var(--color-fg); }
+.chat-prose tr:last-child td { border-bottom: 0; }
+.chat-prose input[type="checkbox"] { margin-inline-end: 0.4em; accent-color: var(--color-accent); }
+
+/* Blinking caret appended to the streaming message. */
+@keyframes caret-blink { 50% { opacity: 0; } }
+.stream-caret {
+  display: inline-block;
+  width: 0.5em;
+  height: 1.05em;
+  margin-inline-start: 2px;
+  vertical-align: text-bottom;
+  border-radius: 1px;
+  background: var(--color-fg-muted);
+  animation: caret-blink 1s steps(1) infinite;
+}
+
+@keyframes dot-bounce {
+  0%, 80%, 100% { transform: translateY(0); opacity: 0.35; }
+  40% { transform: translateY(-3px); opacity: 1; }
+}
+.typing-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--color-fg-muted);
+  animation: dot-bounce 1.2s infinite ease-in-out;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.15s; }
+.typing-dot:nth-child(3) { animation-delay: 0.3s; }
+
+/* highlight.js tokens mapped onto the palette (GitHub-dark-like). */
+.hljs { color: #d6d7db; background: transparent; }
+.hljs-comment, .hljs-quote { color: #6c6e76; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-type, .hljs-doctag { color: #ff7b72; }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-template-tag { color: #a5d6ff; }
+.hljs-number, .hljs-symbol, .hljs-bullet, .hljs-variable.language_ { color: #79c0ff; }
+.hljs-title, .hljs-title.function_, .hljs-section { color: #d2a8ff; }
+.hljs-attr, .hljs-attribute, .hljs-property, .hljs-params { color: #ffa657; }
+.hljs-built_in, .hljs-title.class_, .hljs-meta { color: #7ee2b8; }
+.hljs-name, .hljs-tag, .hljs-selector-class, .hljs-selector-id { color: #7ee787; }
+.hljs-deletion { color: #ffa198; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }
+
+@keyframes skeleton-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.skeleton {
+  border-radius: 6px;
+  background: var(--color-surface-3);
+  animation: skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

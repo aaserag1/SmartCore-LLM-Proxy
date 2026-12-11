@@ -36,13 +36,16 @@ def summarize_stats(
             "total_tokens": 0,
             "by_provider": [],
             "by_model_group": [],
+            "timeline": [],
+            "recent_issues": [],
         }
 
     init_stats_db(target)
+    now = datetime.now(timezone.utc)
     where_clause = ""
     params: tuple[Any, ...] = ()
     if since_hours is not None and since_hours > 0:
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=since_hours)).isoformat()
+        cutoff = (now - timedelta(hours=since_hours)).isoformat()
         where_clause = "WHERE timestamp >= ?"
         params = (cutoff,)
 
@@ -95,6 +98,51 @@ def summarize_stats(
             params,
         ).fetchall()
 
+        # The rolling window is independent of since_hours and spans 25 UTC
+        # clock hours when it includes partial hours at both ends.
+        timeline_hours = 24
+        timeline_cutoff = now - timedelta(hours=timeline_hours)
+        timeline_rows = conn.execute(
+            """
+            SELECT
+                substr(timestamp, 1, 13) AS hour,
+                COUNT(*) AS requests,
+                COALESCE(SUM(CASE WHEN status = 'failure' THEN 1 ELSE 0 END), 0) AS failures,
+                COALESCE(SUM(CASE WHEN status = 'success' AND is_fallback = 1 THEN 1 ELSE 0 END), 0) AS fallbacks,
+                COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+            FROM request_events
+            WHERE timestamp BETWEEN ? AND ?
+            GROUP BY hour
+            """,
+            (timeline_cutoff.isoformat(), now.isoformat()),
+        ).fetchall()
+
+        recent_issue_rows = conn.execute(
+            """
+            SELECT timestamp, model_group, provider, status, is_fallback, error_type, latency_ms
+            FROM request_events
+            WHERE status = 'failure' OR is_fallback = 1
+            ORDER BY timestamp DESC
+            LIMIT 8
+            """
+        ).fetchall()
+
+    by_hour = {row["hour"]: row for row in timeline_rows}
+    timeline = []
+    first_hour = timeline_cutoff.replace(minute=0, second=0, microsecond=0)
+    for i in range(timeline_hours + 1):
+        bucket = first_hour + timedelta(hours=i)
+        row = by_hour.get(bucket.strftime("%Y-%m-%dT%H"))
+        timeline.append(
+            {
+                "hour": bucket.isoformat(),
+                "requests": int(row["requests"]) if row else 0,
+                "failures": int(row["failures"]) if row else 0,
+                "fallbacks": int(row["fallbacks"]) if row else 0,
+                "avg_latency_ms": round(float(row["avg_latency_ms"]), 1) if row else 0.0,
+            }
+        )
+
     return {
         "database": str(target),
         "exists": True,
@@ -123,6 +171,19 @@ def summarize_stats(
                 "total_tokens": int(row["total_tokens"]),
             }
             for row in model_rows
+        ],
+        "timeline": timeline,
+        "recent_issues": [
+            {
+                "timestamp": row["timestamp"],
+                "model_group": row["model_group"],
+                "provider": row["provider"],
+                "status": row["status"],
+                "is_fallback": bool(row["is_fallback"]),
+                "error_type": row["error_type"],
+                "latency_ms": round(float(row["latency_ms"]), 1),
+            }
+            for row in recent_issue_rows
         ],
     }
 

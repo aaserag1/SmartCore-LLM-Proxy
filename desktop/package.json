@@ -1,0 +1,74 @@
+{
+  "name": "smartcore-studio",
+  "version": "2.0.0",
+  "description": "SmartCore Studio — Open-Source AI Gateway, Key Vault, and Multi-Model Chat Desktop App",
+  "main": "main.js",
+  "repository": "https://github.com/aaserag1/SmartCore-LLM-Proxy",
+  "author": "Ahmed Adel (Abo Adel)",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis portable --publish never",
+    "dist:dir": "electron-builder --win --dir --publish never"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.smartcore.studio",
+    "productName": "SmartCore Studio",
+    "publish": null,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../scripts",
+        "to": "backend/scripts"
+      },
+      {
+        "from": "../config.yaml",
+        "to": "backend/config.yaml"
+      },
+      {
+        "from": "../.env.example",
+        "to": "backend/.env.example"
+      },
+      {
+        "from": "../requirements.txt",
+        "to": "backend/requirements.txt"
+      },
+      {
+        "from": "../app/dist",
+        "to": "app_dist"
+      },
+      {
+        "from": "../extension",
+        "to": "extension"
+      },
+      {
+        "from": "resources/backend",
+        "to": "backend"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "assets/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}
