@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 import logging
 import os
 from pathlib import Path
@@ -20,6 +20,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from agent_protocol import ChatInputMessage  # noqa: E402
 from browser_agent import (  # noqa: E402
     BrowserSessionManager,
     get_browser_media_dir,
@@ -266,7 +267,7 @@ def create_app(
     async def _route_chat_turn(
         *,
         requested_model: str,
-        messages: list[dict[str, str]],
+        messages: list[ChatInputMessage],
         env_map: dict[str, str],
         gateway_base: str | None,
         master_key: str,
@@ -277,11 +278,12 @@ def create_app(
         is_bridge = requested_model.startswith("bridge/") or preferred_provider == "web_bridge"
         if is_bridge:
             bridge_model = requested_model if requested_model.startswith("bridge/") else "bridge/auto"
-            async for event in bridge_manager.stream_prompt(
+            async with aclosing(bridge_manager.stream_prompt(
                 requested_model=bridge_model,
                 messages=messages,
-            ):
-                yield event
+            )) as turn:
+                async for event in turn:
+                    yield event
             return
 
         async for event in stream_chat_completion(

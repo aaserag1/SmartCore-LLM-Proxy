@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import doctor  # noqa: E402
-from metrics_callback import SmartCoreMetricsLogger  # noqa: E402
+from metrics_callback import SmartCoreMetricsLogger, init_stats_db  # noqa: E402
 import start_proxy  # noqa: E402
 from stats import format_stats_report, reset_stats, summarize_stats  # noqa: E402
 
@@ -89,6 +91,39 @@ class StatsAndMetricsTests(unittest.TestCase):
             reset_stats(db_path)
             cleared = summarize_stats(db_path)
             self.assertEqual(cleared["total_requests"], 0)
+
+    def test_timeline_covers_rolling_day_and_counts_only_successful_fallbacks(self) -> None:
+        now = datetime(2026, 12, 11, 18, 40, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = init_stats_db(Path(directory) / "stats.db")
+            events = [
+                (now - timedelta(hours=24, minutes=1), "success", 0),
+                (now - timedelta(hours=23, minutes=50), "success", 0),
+                (now - timedelta(minutes=10), "success", 0),
+                (now - timedelta(minutes=5), "success", 1),
+                (now, "failure", 1),
+                (now + timedelta(minutes=1), "success", 0),
+            ]
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.executemany(
+                    """
+                    INSERT INTO request_events (timestamp, model_group, provider_model, provider, status, is_fallback)
+                    VALUES (?, 'smart-core', 'demo/model', 'demo', ?, ?)
+                    """,
+                    [(timestamp.isoformat(), status, fallback) for timestamp, status, fallback in events],
+                )
+
+            with patch("stats.datetime") as clock:
+                clock.now.return_value = now
+                timeline = summarize_stats(db_path, since_hours=1)["timeline"]
+
+        self.assertEqual(len(timeline), 25)
+        self.assertEqual(timeline[0]["hour"], "2026-12-10T18:00:00+00:00")
+        self.assertEqual(timeline[0]["requests"], 1)
+        self.assertEqual(sum(bucket["requests"] for bucket in timeline), 4)
+        self.assertEqual(timeline[-1]["requests"], 3)
+        self.assertEqual(timeline[-1]["failures"], 1)
+        self.assertEqual(timeline[-1]["fallbacks"], 1)
 
 
 class DoctorAndCliTests(unittest.TestCase):

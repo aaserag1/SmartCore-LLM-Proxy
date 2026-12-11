@@ -57,6 +57,7 @@ class ChatCreateBody(BaseModel):
 
 class ChatMessageBody(BaseModel):
     content: str
+    resume_action_id: str | None = None
     model: str = "smart-core"
     preferred_provider: str | None = None
     preferred_key_index: int | None = None
@@ -122,6 +123,10 @@ class BridgeAdapterBody(BaseModel):
     send_selectors: list[str] = Field(default_factory=list)
     response_selectors: list[str] = Field(default_factory=list)
     stop_selectors: list[str] = Field(default_factory=list)
+    attachment_input_selectors: list[str] | None = None
+    attachment_button_selectors: list[str] | None = None
+    attachment_ready_selectors: list[str] | None = None
+    single_container: bool | None = None
     submit_on_enter: bool = True
 
 

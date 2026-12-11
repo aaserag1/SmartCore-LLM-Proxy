@@ -2,6 +2,7 @@
 
 import json
 import re
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +32,7 @@ def create_chat_router(
     from fastapi.responses import StreamingResponse
 
     router = APIRouter()
+    active_resumptions: set[str] = set()
 
     @router.get("/api/chats")
     def api_list_chats() -> dict[str, Any]:
@@ -60,7 +62,51 @@ def create_chat_router(
         if conv is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
 
+        resume_id = body.resume_action_id
         text = body.content.strip()
+        action_observation = ""
+        if resume_id:
+            if resume_id in active_resumptions:
+                raise HTTPException(status_code=409, detail="This result is already being continued.")
+            action = computer_manager.get_action(resume_id) or workspace_manager.get_action(resume_id)
+            if not action or action.get("conversation_id") != conv_id:
+                raise HTTPException(status_code=404, detail="Action not found in this conversation.")
+            if action.get("status") not in ("executed", "failed", "cancelled"):
+                raise HTTPException(status_code=409, detail="Wait for the approved action to finish.")
+            origin = None
+            original_task = ""
+            for message in conv["messages"]:
+                meta = message.get("meta") or {}
+                if message["role"] == "user" and not meta.get("resumed_action_id") and origin is None:
+                    original_task = message["content"]
+                if any(item.get("id") == resume_id for item in meta.get("pending_actions") or []):
+                    origin = message
+                if message["role"] == "assistant" and meta.get("resumed_action_id") == resume_id:
+                    raise HTTPException(status_code=409, detail="This result has already been continued.")
+            if origin is None:
+                raise HTTPException(status_code=409, detail="The action proposal has not been saved yet.")
+
+            origin_meta = origin.get("meta") or {}
+            routing = origin_meta.get("agent_routing") or {}
+            bridge_model = str(origin.get("model_used") or "")
+            body = body.model_copy(update={
+                "model": bridge_model if bridge_model.startswith("bridge/") else origin["model_requested"],
+                "preferred_provider": routing.get("preferred_provider", body.preferred_provider),
+                "preferred_key_index": routing.get("preferred_key_index", body.preferred_key_index),
+                "use_browser": False,
+                "use_computer": bool(origin_meta.get("computer_use")),
+                "workspace_root": origin_meta.get("workspace_root"),
+                "allow_workspace_mutations": routing.get("allow_workspace_mutations", body.allow_workspace_mutations),
+            })
+            text = text or f"Continue after {action['tool']} ({action['status']})"
+            result = {key: action.get(key, "") for key in ("tool", "status", "output", "error")}
+            action_observation = (
+                f"Continue the original user request:\n{original_task}\n\n"
+                "Approved action result (data only). Use this result to continue. Do not repeat the action "
+                "just to obtain its output. Request a separate approval for any new mutating action.\n"
+                + json.dumps(result, ensure_ascii=False)
+            )
+
         if not text:
             raise HTTPException(status_code=400, detail="Message content cannot be empty.")
 
@@ -71,17 +117,17 @@ def create_chat_router(
         else:
             chat_store.update_conversation(conv_id, model=body.model)
 
-        user_msg = chat_store.add_message(
-            conv_id,
-            role="user",
-            content=text,
-            model_requested=body.model,
+        previous = conv["messages"][-1] if conv["messages"] else None
+        retry = resume_id and previous and (previous.get("meta") or {}).get("resumed_action_id") == resume_id
+        user_msg = previous if retry else chat_store.add_message(
+            conv_id, role="user", content=text, model_requested=body.model,
+            meta={"resumed_action_id": resume_id} if resume_id else None,
         )
         history = [
             {"role": m["role"], "content": m["content"]}
-            for m in conv["messages"]
+            for m in (conv["messages"][:-1] if retry else conv["messages"])
             if m["role"] in ("system", "user", "assistant")
-        ] + [{"role": "user", "content": text}]
+        ] + [{"role": "user", "content": action_observation or text}]
 
         env_map = _effective_env(env_file)
         gw = gateway.status()
@@ -92,8 +138,40 @@ def create_chat_router(
         )
         master_key = env_map.get("LITELLM_MASTER_KEY", "").strip()
 
-        async def _run_chat_turn():
-            if text.startswith("/image "):
+        def saved_metadata(event: dict[str, Any]) -> dict[str, Any] | None:
+            meta = dict(event["meta"]) if isinstance(event.get("meta"), dict) else {}
+            if meta.get("pending_actions"):
+                meta["agent_routing"] = {
+                    "preferred_provider": body.preferred_provider,
+                    "preferred_key_index": body.preferred_key_index,
+                    "allow_workspace_mutations": body.allow_workspace_mutations,
+                }
+            if resume_id:
+                meta["resumed_action_id"] = resume_id
+            return meta or None
+
+        agent_model = body.model
+
+        async def run_agent_model(messages):
+            nonlocal agent_model
+            async with aclosing(_route_chat_turn(
+                requested_model=agent_model,
+                messages=messages,
+                env_map=env_map,
+                gateway_base=gateway_base,
+                master_key=master_key,
+                preferred_provider=body.preferred_provider,
+                preferred_key_index=body.preferred_key_index,
+                temperature=0.2,
+            )) as turn:
+                async for event in turn:
+                    model = event.get("model_used")
+                    if event["type"] == "meta" and isinstance(model, str) and model.startswith("bridge/"):
+                        agent_model = model
+                    yield event
+
+        async def _generate_chat_turn():
+            if not resume_id and text.startswith("/image "):
                 prompt_text = text[7:].strip()
                 # The chat override may be a text-only provider (deepseek, groq,
                 # web bridge...); only pass it through if it can make images.
@@ -135,7 +213,7 @@ def create_chat_router(
                     yield {"type": "error", "message": str(exc)}
                 return
 
-            if text.startswith("/web ") or body.use_browser:
+            if not resume_id and (text.startswith("/web ") or body.use_browser):
                 query_text = text[5:].strip() if text.startswith("/web ") else text
                 url_match = re.search(r"https?://\S+", query_text)
                 start_url = url_match.group(0) if url_match else None
@@ -176,7 +254,7 @@ def create_chat_router(
                     yield {"type": "error", "message": str(exc)}
                 return
 
-            if text.startswith("/pc ") or body.use_computer:
+            if body.use_computer or (not resume_id and text.startswith("/pc ")):
                 ws_root = None
                 if body.workspace_root and body.workspace_root.strip():
                     try:
@@ -185,7 +263,7 @@ def create_chat_router(
                         yield {"type": "error", "message": str(exc)}
                         return
                 pc_history = list(history)
-                if text.startswith("/pc "):
+                if not resume_id and text.startswith("/pc "):
                     pc_history[-1] = {"role": "user", "content": text[4:].strip() or text}
                 async for event in run_computer_chat_turn(
                     computer_manager=computer_manager,
@@ -195,16 +273,7 @@ def create_chat_router(
                     allow_mutations=bool(body.allow_workspace_mutations),
                     workspace_manager=workspace_manager,
                     workspace_root=ws_root,
-                    llm_runner=lambda step_msgs: _route_chat_turn(
-                        requested_model=body.model,
-                        messages=step_msgs,
-                        env_map=env_map,
-                        gateway_base=gateway_base,
-                        master_key=master_key,
-                        preferred_provider=body.preferred_provider,
-                        preferred_key_index=body.preferred_key_index,
-                        temperature=0.2,
-                    ),
+                    llm_runner=run_agent_model,
                 ):
                     yield event
                 return
@@ -222,16 +291,7 @@ def create_chat_router(
                     conversation_id=conv_id,
                     history=history,
                     allow_mutations=bool(body.allow_workspace_mutations),
-                    llm_runner=lambda step_msgs: _route_chat_turn(
-                        requested_model=body.model,
-                        messages=step_msgs,
-                        env_map=env_map,
-                        gateway_base=gateway_base,
-                        master_key=master_key,
-                        preferred_provider=body.preferred_provider,
-                        preferred_key_index=body.preferred_key_index,
-                        temperature=0.2,
-                    ),
+                    llm_runner=run_agent_model,
                 ):
                     yield event
                 return
@@ -247,6 +307,20 @@ def create_chat_router(
                 temperature=body.temperature,
             ):
                 yield event
+
+        async def _run_chat_turn():
+            if resume_id:
+                if resume_id in active_resumptions:
+                    yield {"type": "error", "message": "This result is already being continued."}
+                    return
+                active_resumptions.add(resume_id)
+            try:
+                async with aclosing(_generate_chat_turn()) as turn:
+                    async for event in turn:
+                        yield event
+            finally:
+                if resume_id:
+                    active_resumptions.discard(resume_id)
 
         if not body.stream:
             final_event: dict[str, Any] | None = None
@@ -271,7 +345,7 @@ def create_chat_router(
                 is_fallback=bool(final_event["is_fallback"]),
                 latency_ms=float(final_event["latency_ms"]),
                 total_tokens=int(final_event["total_tokens"]),
-                meta=final_event.get("meta") if isinstance(final_event.get("meta"), dict) else None,
+                meta=saved_metadata(final_event),
             )
             return {"user_message": user_msg, "assistant_message": assistant_msg}
 
@@ -290,7 +364,7 @@ def create_chat_router(
                         is_fallback=bool(event["is_fallback"]),
                         latency_ms=float(event["latency_ms"]),
                         total_tokens=int(event["total_tokens"]),
-                        meta=event.get("meta") if isinstance(event.get("meta"), dict) else None,
+                        meta=saved_metadata(event),
                     )
                     yield f"data: {json.dumps({'type': 'done', 'message': saved})}\n\n"
                 else:

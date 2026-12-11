@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import sys
@@ -23,6 +25,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from agent_protocol import ChatInputMessage, message_text  # noqa: E402
 from browser_agent import BrowserSessionManager, validate_browser_url  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -354,46 +357,84 @@ def detect_human_gate(
 
 
 def format_messages_for_web_chat(
-    messages: list[dict[str, str]],
+    messages: list[ChatInputMessage],
     *,
     send_history: bool = True,
 ) -> str:
     """Format OpenAI-style chat messages for a single web chat prompt input."""
-    cleaned = [
-        {
-            "role": str(m.get("role", "user")).strip().lower(),
-            "content": str(m.get("content", "")).strip(),
-        }
-        for m in messages
-        if str(m.get("content", "")).strip()
-    ]
-    if not cleaned:
-        return ""
-
-    system_notes = [m["content"] for m in cleaned if m["role"] == "system"]
-    convo = [m for m in cleaned if m["role"] in ("user", "assistant")]
+    system_notes: list[str] = []
+    convo: list[tuple[str, str]] = []
+    current_request: str | None = None
+    snapshot = ""
+    snapshot_index = -1
+    for message in messages:
+        role = str(message.get("role", "user")).strip().lower()
+        content = message_text(message.get("content")).strip()
+        if not content:
+            continue
+        if role == "system":
+            system_notes.append(content)
+        elif role in ("user", "assistant"):
+            if role == "user" and content.startswith("User request:\n"):
+                request, separator, captured = content.partition("\n\nLocal Machine Snapshot:\n")
+                if separator:
+                    current_request = request
+                    snapshot = captured
+                    snapshot_index = len(convo)
+                    content = request
+            convo.append((role, content))
     if not convo:
         return "\n\n".join(system_notes)
 
-    if not send_history or len(convo) == 1:
-        latest = convo[-1]["content"]
-        if system_notes:
-            sys_block = "\n".join(system_notes)[:1200]
-            return f"[System Instructions]\n{sys_block}\n\n{latest}"
-        return latest
-
     lines: list[str] = []
     if system_notes:
-        lines.append("[System Instructions]\n" + "\n".join(system_notes)[:1200])
-    prior = convo[:-1][-6:]
-    if prior:
-        history_parts = []
-        for turn in prior:
-            speaker = "User" if turn["role"] == "user" else "Assistant"
-            history_parts.append(f"{speaker}: {turn['content'][:1500]}")
-        lines.append("[Conversation Context]\n" + "\n\n".join(history_parts))
-    lines.append("[Current Request]\n" + convo[-1]["content"])
+        lines.append("[System Instructions]\n" + "\n".join(system_notes))
+    history_parts: list[str] = []
+    budget = 9_000
+    if send_history:
+        for index in range(len(convo) - 2, max(-1, len(convo) - 8), -1):
+            if index == snapshot_index:
+                continue
+            role, content = convo[index]
+            directive = re.sub(r"^(?:```(?:json)?|json)\s*", "", content, flags=re.IGNORECASE)
+            if role == "assistant" and re.match(r'^\{\s*"(?:tool|action)"\s*:', directive):
+                try:
+                    json.JSONDecoder().raw_decode(directive)
+                except json.JSONDecodeError:
+                    continue
+            entry = f"{'User' if role == 'user' else 'Assistant'}: {content}"
+            # Keep complete messages. Partial JSON in history can look like a tool call.
+            if len(entry) <= budget:
+                history_parts.append(entry)
+                budget -= len(entry)
+    if history_parts:
+        lines.append("[Conversation Context]\n" + "\n\n".join(reversed(history_parts)))
+
+    latest = convo[-1][1]
+    if current_request is not None:
+        observation = f"\n\nLatest instruction or tool result:\n{latest}" if snapshot_index < len(convo) - 1 else ""
+        latest = f"{current_request}\n\nLocal Machine Snapshot:\n{snapshot}{observation}"
+    if history_parts or snapshot:
+        latest = "[Current Request]\n" + latest
+    lines.append(latest)
     return "\n\n".join(lines)
+
+
+def _latest_bridge_attachment(messages: list[ChatInputMessage]) -> dict[str, str] | None:
+    for message in reversed(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in reversed(content):
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            image = part.get("image_url")
+            url = str(image.get("url", "")) if isinstance(image, dict) else ""
+            prefix = "data:image/png;base64,"
+            if not url.startswith(prefix) or len(url) > len(prefix) + 11_184_812:
+                raise ValueError("The Web Chat Bridge supports one local PNG attachment up to 8 MiB.")
+            return {"name": "smartcore-screen.png", "mime_type": "image/png", "base64": url[len(prefix):]}
+    return None
 
 
 class BridgeConfigStore:
@@ -552,6 +593,11 @@ class BridgeConfigStore:
                 "submit_on_enter": bool(spec.get("submit_on_enter", existing.get("submit_on_enter", True))),
             }
         )
+        for field_name in ("attachment_input_selectors", "attachment_button_selectors", "attachment_ready_selectors"):
+            if field_name in spec:
+                existing[field_name] = [str(value).strip() for value in spec[field_name] if str(value).strip()]
+        if "single_container" in spec:
+            existing["single_container"] = bool(spec["single_container"])
         custom[clean_id] = existing
         current["custom_adapters"] = custom
         self._save_raw(current)
@@ -568,6 +614,7 @@ class BridgeTabState:
     enabled: bool = True
     status: str = "ready"
     last_error: str = ""
+    image_attachments: bool = False
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
@@ -591,8 +638,16 @@ class BridgeTabState:
             "enabled": self.enabled,
             "status": self.status,
             "last_error": self.last_error,
+            "image_attachments": self.image_attachments,
             "updated_at": self.updated_at,
         }
+
+
+@dataclass
+class PendingBridgePrompt:
+    conn_id: str
+    tab_id: str
+    queue: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
 
 
 class WebBridgeManager:
@@ -610,7 +665,7 @@ class WebBridgeManager:
         self.store = BridgeConfigStore(config_path or get_bridge_config_path(project_root))
         self._connections: dict[str, Any] = {}
         self._tabs: dict[str, BridgeTabState] = {}
-        self._pending: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self._pending: dict[str, PendingBridgePrompt] = {}
         self._target_locks: dict[str, asyncio.Lock] = {}
         self._last_sent_at: dict[str, float] = {}
         self._events: deque[dict[str, Any]] = deque(maxlen=40)
@@ -642,6 +697,9 @@ class WebBridgeManager:
 
     async def unregister_connection(self, conn_id: str) -> None:
         self._connections.pop(conn_id, None)
+        for pending in self._pending.values():
+            if pending.conn_id == conn_id:
+                pending.queue.put_nowait({"type": "prompt_error", "message": "Browser extension disconnected before the reply completed."})
         removed_ids = [
             tid for tid, tab in self._tabs.items() if tab.conn_id == conn_id
         ]
@@ -656,13 +714,11 @@ class WebBridgeManager:
 
     def handle_ws_message(self, conn_id: str, payload: dict[str, Any]) -> None:
         msg_type = str(payload.get("type", "")).strip()
-        adapters = self.store.get_adapters()
-
         if msg_type == "register_tabs":
+            adapters = self.store.get_adapters()
             tabs_raw = payload.get("tabs") or []
-            # Remove prior tabs from this connection unless refreshed in this snapshot
-            for key in [k for k, t in self._tabs.items() if t.conn_id == conn_id]:
-                self._tabs.pop(key, None)
+            previous = {tab.tab_id: tab for tab in self._tabs.values() if tab.conn_id == conn_id}
+            refreshed: set[str] = set()
             if isinstance(tabs_raw, list):
                 for item in tabs_raw:
                     if not isinstance(item, dict):
@@ -679,16 +735,22 @@ class WebBridgeManager:
                         adapter_id = detected_id
                     else:
                         adapter_id = raw_adapter if raw_adapter in adapters else "custom"
-                    tab = BridgeTabState(
-                        tab_id=raw_tab_id,
-                        conn_id=conn_id,
-                        title=str(item.get("title") or url)[:120],
-                        url=url,
-                        adapter_id=adapter_id,
-                        enabled=bool(item.get("enabled", True)),
-                        status=str(item.get("status") or "ready"),
-                    )
+                    title = str(item.get("title") or url)[:120]
+                    tab = previous.get(raw_tab_id) or BridgeTabState(raw_tab_id, conn_id, title, url, adapter_id)
+                    tab.title, tab.url, tab.adapter_id = title, url, adapter_id
+                    tab.enabled = bool(item.get("enabled", True))
+                    tab.image_attachments = payload.get("image_attachments") is True
+                    refreshed.add(raw_tab_id)
                     self._tabs[tab.target_id] = tab
+            for tab_id, tab in previous.items():
+                if tab_id not in refreshed and self._tabs.get(tab.target_id) is tab:
+                    self._tabs.pop(tab.target_id)
+            for pending in self._pending.values():
+                if pending.conn_id == conn_id and pending.tab_id not in refreshed:
+                    pending.queue.put_nowait({
+                        "type": "prompt_error", "cancel_local": True,
+                        "message": "The paired browser tab was closed or detached before the reply completed.",
+                    })
             return
 
         if msg_type in (
@@ -700,9 +762,9 @@ class WebBridgeManager:
             "prompt_error",
         ):
             request_id = str(payload.get("request_id") or "").strip()
-            queue = self._pending.get(request_id)
-            if queue is not None:
-                queue.put_nowait(payload)
+            pending = self._pending.get(request_id)
+            if pending is not None and pending.conn_id == conn_id:
+                pending.queue.put_nowait(payload)
 
     async def toggle_tab(self, target_id: str, enabled: bool) -> dict[str, Any]:
         tab = self._tabs.get(target_id)
@@ -888,7 +950,7 @@ class WebBridgeManager:
         self,
         *,
         requested_model: str,
-        messages: list[dict[str, str]],
+        messages: list[ChatInputMessage],
         timeout_s: float = 120.0,
     ) -> AsyncIterator[dict[str, Any]]:
         """Route a chat prompt to an active Extension tab or Persistent Playwright chat."""
@@ -896,7 +958,8 @@ class WebBridgeManager:
         adapters = self.store.get_adapters()
         try:
             target = self._resolve_target(requested_model)
-        except RuntimeError as exc:
+            attachment = _latest_bridge_attachment(messages)
+        except (RuntimeError, ValueError) as exc:
             yield {"type": "error", "message": str(exc)}
             return
 
@@ -929,59 +992,71 @@ class WebBridgeManager:
             }
 
             if target["source"] == "extension":
-                ws = self._connections.get(str(target["conn_id"]))
-                if ws is None:
+                tab_state = self._tabs.get(target_id)
+                conn_id = str(target["conn_id"])
+                ws = self._connections.get(conn_id)
+                if ws is None or tab_state is None or tab_state.conn_id != conn_id or not tab_state.enabled:
                     yield {
                         "type": "error",
-                        "message": "Browser extension connection closed before sending prompt.",
+                        "message": "The paired browser tab became unavailable before the prompt was sent.",
+                    }
+                    return
+                if attachment and not tab_state.image_attachments:
+                    yield {
+                        "type": "error",
+                        "message": "Reload the updated SmartCore extension and reconnect the tab to send screen images.",
                     }
                     return
 
                 request_id = uuid.uuid4().hex[:14]
-                queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-                self._pending[request_id] = queue
-                tab_state = self._tabs.get(target_id)
-                if tab_state:
-                    tab_state.status = "busy"
+                pending = PendingBridgePrompt(conn_id, str(target["tab_id"]))
+                self._pending[request_id] = pending
+                tab_state.status = "busy"
 
                 accumulated = ""
+                finished = False
                 try:
-                    await ws.send_json(
-                        {
-                            "type": "prompt_request",
-                            "request_id": request_id,
-                            "tab_id": target["tab_id"],
-                            "adapter": adapter,
-                            "prompt": prompt,
-                        }
-                    )
-                    deadline = time.monotonic() + timeout_s
+                    request = {
+                        "type": "prompt_request",
+                        "request_id": request_id,
+                        "tab_id": pending.tab_id,
+                        "tab_url": target["url"],
+                        "adapter": adapter,
+                        "prompt": prompt,
+                        "timeout_ms": round(timeout_s * 1000),
+                    }
+                    if attachment:
+                        request["attachment"] = attachment
+                    await ws.send_json(request)
+                    # The tab enforces timeout_ms itself and then reports a final
+                    # reply or a specific error; give that report time to arrive.
+                    deadline = time.monotonic() + timeout_s + 10.0
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError("Timed out waiting for response from browser tab.")
                         step_timeout = min(remaining, 32.0 if not accumulated else 45.0)
-                        msg = await asyncio.wait_for(queue.get(), timeout=step_timeout)
+                        msg = await asyncio.wait_for(pending.queue.get(), timeout=step_timeout)
                         mtype = str(msg.get("type", ""))
                         if mtype == "prompt_progress":
-                            # Site is still generating (stop button visible): the
-                            # next wait_for restarts its step timeout.
-                            deadline = max(deadline, time.monotonic() + 30.0)
+                            # Heartbeat from the tab's poll loop (sent every ~5s
+                            # while it waits): the next wait_for restarts its step timeout.
                             continue
                         if mtype == "prompt_delta":
                             piece = str(msg.get("content") or "")
                             if piece:
                                 accumulated += piece
-                                deadline = max(deadline, time.monotonic() + 30.0)
                                 yield {"type": "delta", "content": piece}
                         elif mtype == "prompt_replace":
                             replaced = str(msg.get("content") or "")
                             if replaced:
                                 accumulated = replaced
-                                deadline = max(deadline, time.monotonic() + 30.0)
                                 yield {"type": "replace", "content": accumulated}
                         elif mtype == "prompt_done":
+                            finished = True
                             final_text = str(msg.get("content") or accumulated)
+                            if not final_text:
+                                raise RuntimeError("The browser returned an empty reply.")
                             if final_text != accumulated:
                                 if len(final_text) > len(accumulated) and final_text.startswith(accumulated):
                                     extra = final_text[len(accumulated) :]
@@ -1021,6 +1096,7 @@ class WebBridgeManager:
                             }
                             return
                         elif mtype == "prompt_needs_human":
+                            finished = True
                             reason = str(
                                 msg.get("message")
                                 or "Login or human verification is required in the browser tab."
@@ -1036,6 +1112,7 @@ class WebBridgeManager:
                             yield {"type": "error", "message": reason}
                             return
                         elif mtype == "prompt_error":
+                            finished = not msg.get("cancel_local", False)
                             err = str(msg.get("message") or "Extension bridge failed.")
                             if tab_state:
                                 tab_state.status = "error"
@@ -1046,7 +1123,8 @@ class WebBridgeManager:
                 except asyncio.TimeoutError:
                     err_msg = (
                         f"Timed out waiting for a reply from browser tab ({adapter_id}). "
-                        "Make sure the tab is open, signed in, and uses the matching site adapter in the Extension."
+                        "Make sure the tab is open, signed in, and uses the matching site adapter in the Extension. "
+                        "If it keeps happening, reload the SmartCore extension and the chat tab."
                     )
                     if tab_state:
                         tab_state.status = "error"
@@ -1067,6 +1145,9 @@ class WebBridgeManager:
                     self._pending.pop(request_id, None)
                     if tab_state and tab_state.status == "busy":
                         tab_state.status = "ready"
+                    if not finished and self._connections.get(conn_id) is ws:
+                        with suppress(Exception):
+                            await asyncio.shield(ws.send_json({"type": "prompt_cancel", "request_id": request_id}))
 
             # Persistent Playwright Web Chat path
             self._pw_status = "busy"
@@ -1077,12 +1158,16 @@ class WebBridgeManager:
                     adapter=adapter,
                     timeout_s=timeout_s,
                     gate_detector=detect_human_gate,
+                    attachment=attachment,
                 ):
                     if ev["type"] == "delta":
                         piece = str(ev.get("content") or "")
                         if piece:
                             accumulated += piece
                             yield {"type": "delta", "content": piece}
+                    elif ev["type"] == "replace":
+                        accumulated = str(ev.get("content") or "")
+                        yield {"type": "replace", "content": accumulated}
                     elif ev["type"] == "done":
                         accumulated = str(ev.get("content") or accumulated)
                         latency_ms = (time.perf_counter() - t0) * 1000.0

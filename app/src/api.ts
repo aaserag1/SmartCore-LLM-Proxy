@@ -20,6 +20,7 @@ import type {
   StatsResponse,
   StudioSettings,
   WorkspaceAction,
+  ActionOutputEvent,
   WorkspaceFileReadResponse,
   WorkspaceRecentFolder,
   WorkspaceTreeResponse,
@@ -82,6 +83,38 @@ async function fetchWithStudioAuth(path: string, init?: RequestInit): Promise<Re
     res = await fetch(`${getApiBase()}${path}`, buildInit(studioToken));
   }
   return res;
+}
+
+async function readSseStream(
+  res: Response,
+  onEvent: (ev: Record<string, unknown>) => void
+): Promise<void> {
+  if (!res.ok || !res.body) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `HTTP ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      const line = block
+        .split("\n")
+        .find((entry) => entry.startsWith("data:"));
+      if (!line) continue;
+      try {
+        onEvent(JSON.parse(line.slice(5).trim()));
+      } catch {
+        // ignore partial JSON chunks
+      }
+    }
+  }
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -180,6 +213,7 @@ export const api = {
     chatId: string,
     payload: {
       content: string;
+      resume_action_id?: string;
       model: string;
       preferred_provider?: string | null;
       preferred_key_index?: number | null;
@@ -197,32 +231,21 @@ export const api = {
       body: JSON.stringify({ ...payload, stream: true }),
       signal,
     });
-    if (!res.ok || !res.body) {
-      const err = await res.json().catch(() => ({ detail: res.statusText }));
-      throw new Error(err.detail || `HTTP ${res.status}`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
+    await readSseStream(res, onEvent);
+  },
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split("\n\n");
-      buffer = blocks.pop() ?? "";
-      for (const block of blocks) {
-        const line = block
-          .split("\n")
-          .find((entry) => entry.startsWith("data:"));
-        if (!line) continue;
-        try {
-          onEvent(JSON.parse(line.slice(5).trim()));
-        } catch {
-          // ignore partial JSON chunks
-        }
-      }
-    }
+  /** Live stdout/stderr of an approved run_command / run_terminal action (SSE). */
+  async streamActionOutput(
+    scope: "workspace" | "computer",
+    actionId: string,
+    onEvent: (ev: ActionOutputEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const res = await fetchWithStudioAuth(
+      `/api/${scope}/actions/${encodeURIComponent(actionId)}/output`,
+      { method: "GET", signal }
+    );
+    await readSseStream(res, (ev) => onEvent(ev as unknown as ActionOutputEvent));
   },
 
   browserStatus: () => requestJson<BrowserState>("/api/browser/status"),
@@ -386,6 +409,11 @@ export const api = {
       `/api/workspace/actions/${encodeURIComponent(actionId)}/approve`,
       { method: "POST" }
     ),
+  cancelWorkspaceAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(
+      `/api/workspace/actions/${encodeURIComponent(actionId)}/cancel`,
+      { method: "POST" }
+    ),
   rejectWorkspaceAction: (actionId: string) =>
     requestJson<WorkspaceAction>(
       `/api/workspace/actions/${encodeURIComponent(actionId)}/reject`,
@@ -434,6 +462,11 @@ export const api = {
   approveComputerAction: (actionId: string) =>
     requestJson<WorkspaceAction>(
       `/api/computer/actions/${encodeURIComponent(actionId)}/approve`,
+      { method: "POST" }
+    ),
+  cancelComputerAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(
+      `/api/computer/actions/${encodeURIComponent(actionId)}/cancel`,
       { method: "POST" }
     ),
   rejectComputerAction: (actionId: string) =>

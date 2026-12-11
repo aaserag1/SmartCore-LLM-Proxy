@@ -14,7 +14,7 @@ let wsError = "";
 let reconnectTimer = null;
 let wsAuthRejected = false;
 let pingTimer = null;
-let wsOutbox = [];
+const pendingPrompts = new Map();
 
 const KNOWN_SITE_HOSTS = [
   { id: "deepseek", pattern: "chat.deepseek.com" },
@@ -70,10 +70,47 @@ async function collectAttachedTabsPayload() {
   return result;
 }
 
-async function sendTabSnapshot() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+async function sendTabSnapshot(socket = ws) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
   const tabs = await collectAttachedTabsPayload();
-  ws.send(JSON.stringify({ type: "register_tabs", tabs }));
+  if (socket === ws && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: "register_tabs", tabs, image_attachments: true }));
+  }
+}
+
+// Background tabs get their timers throttled (as rarely as once per minute),
+// which stalls the content script's reply polling and trips the Studio's step
+// timeout. While prompts are pending, nudge each tab so its poll loop runs.
+const PROMPT_TICK_MS = 1000;
+let promptTickTimer = null;
+
+function ensurePromptTicker() {
+  if (promptTickTimer || pendingPrompts.size === 0) return;
+  promptTickTimer = setInterval(() => {
+    if (pendingPrompts.size === 0) {
+      clearInterval(promptTickTimer);
+      promptTickTimer = null;
+      return;
+    }
+    for (const [requestId, entry] of pendingPrompts) {
+      void chrome.tabs
+        .sendMessage(entry.tabId, { type: "bridge_tick", request_id: requestId }, { frameId: 0 })
+        .catch(() => {});
+    }
+  }, PROMPT_TICK_MS);
+}
+
+function cancelPrompt(requestId, socket) {
+  const entry = pendingPrompts.get(requestId);
+  if (!entry || entry.socket !== socket) return;
+  pendingPrompts.delete(requestId);
+  void chrome.tabs.sendMessage(entry.tabId, { type: "bridge_cancel_prompt", request_id: requestId }, { frameId: 0 }).catch(() => {});
+}
+
+function cancelSocketPrompts(socket) {
+  for (const [requestId, entry] of pendingPrompts) {
+    if (entry.socket === socket) cancelPrompt(requestId, socket);
+  }
 }
 
 function broadcastBridgeState() {
@@ -102,6 +139,7 @@ async function connectWebSocket() {
   }
   if (ws) {
     try {
+      cancelSocketPrompts(ws);
       ws.onclose = null;
       ws.close();
     } catch {}
@@ -125,27 +163,22 @@ async function connectWebSocket() {
     return;
   }
 
-  ws.onopen = async () => {
+  const socket = ws;
+  socket.onopen = () => {
+    if (socket !== ws) return;
     wsConnected = true;
     wsError = "";
     broadcastBridgeState();
-    await sendTabSnapshot();
-    if (wsOutbox.length > 0) {
-      const pending = wsOutbox.splice(0, wsOutbox.length);
-      for (const payload of pending) {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(payload));
-        }
-      }
-    }
+    void sendTabSnapshot(socket).catch(() => {});
     pingTimer = setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "ping" }));
+      if (socket === ws && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "ping" }));
       }
     }, 20000);
   };
 
-  ws.onmessage = async (event) => {
+  socket.onmessage = async (event) => {
+    if (socket !== ws) return;
     let msg;
     try {
       msg = JSON.parse(event.data);
@@ -153,7 +186,9 @@ async function connectWebSocket() {
       return;
     }
     if (msg.type === "prompt_request") {
-      await forwardPromptToTab(msg);
+      await forwardPromptToTab(msg, socket);
+    } else if (msg.type === "prompt_cancel") {
+      cancelPrompt(msg.request_id, socket);
     } else if (msg.type === "set_tab_enabled") {
       // Studio paused/resumed a tab: persist it so later snapshots agree.
       const settings = await getSettings();
@@ -166,7 +201,9 @@ async function connectWebSocket() {
     }
   };
 
-  ws.onclose = (ev) => {
+  socket.onclose = (ev) => {
+    cancelSocketPrompts(socket);
+    if (socket !== ws) return;
     wsConnected = false;
     wsAuthRejected = ev.code === 4401;
     if (ev.code === 4401) {
@@ -184,52 +221,62 @@ async function connectWebSocket() {
     }
   };
 
-  ws.onerror = () => {
+  socket.onerror = () => {
+    if (socket !== ws) return;
     wsError = "Cannot reach SmartCore Studio WebSocket.";
   };
 }
 
-async function forwardPromptToTab(req) {
+async function forwardPromptToTab(req, socket) {
   const tabId = Number(req.tab_id);
-  if (!Number.isFinite(tabId)) {
-    ws?.send(
-      JSON.stringify({
-        type: "prompt_error",
-        request_id: req.request_id,
-        message: "Invalid target browser tab ID.",
-      })
-    );
-    return;
-  }
+  const requestId = req.request_id;
+  if (!requestId || pendingPrompts.has(requestId)) return;
+  const fail = (message) => {
+    if (socket === ws && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "prompt_error", request_id: requestId, message }));
+    }
+  };
+  if (!Number.isInteger(tabId) || tabId <= 0) return fail("Invalid target browser tab ID.");
 
+  const entry = { socket, tabId };
+  pendingPrompts.set(requestId, entry);
+  ensurePromptTicker();
+  const isCurrent = () => pendingPrompts.get(requestId) === entry && socket === ws && socket.readyState === WebSocket.OPEN;
+  const payload = {
+    type: "bridge_run_prompt",
+    request_id: requestId,
+    adapter: req.adapter,
+    prompt: req.prompt,
+    attachment: req.attachment,
+    timeout_ms: req.timeout_ms,
+    tab_url: req.tab_url,
+  };
   try {
-    await chrome.tabs.sendMessage(tabId, {
-      type: "bridge_run_prompt",
-      request_id: req.request_id,
-      adapter: req.adapter,
-      prompt: req.prompt,
-    });
-  } catch (err) {
-    // Inject content script on demand if tab was open before extension reload
+    const [settings, tab] = await Promise.all([getSettings(), chrome.tabs.get(tabId)]);
+    if (!isCurrent()) return;
+    const paired = settings.attachedTabs?.[String(tabId)];
+    if (!paired || paired.enabled === false) throw new Error("The browser tab is detached or paused.");
+    if (req.tab_url && new URL(tab.url).origin !== new URL(req.tab_url).origin) {
+      throw new Error("The browser tab changed sites before the prompt could be sent.");
+    }
+    let answer;
     try {
+      answer = await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 });
+    } catch (error) {
+      // Only retry when the browser confirms the content script was absent.
+      if (!/receiving end does not exist/i.test(String(error?.message || error)) || !isCurrent()) throw error;
       await chrome.scripting.executeScript({
         target: { tabId },
         files: ["bridge_content.js"],
       });
-      await chrome.tabs.sendMessage(tabId, {
-        type: "bridge_run_prompt",
-        request_id: req.request_id,
-        adapter: req.adapter,
-        prompt: req.prompt,
-      });
-    } catch (innerErr) {
-      ws?.send(
-        JSON.stringify({
-          type: "prompt_error",
-          request_id: req.request_id,
-          message: `Cannot reach tab ${tabId}: ${innerErr?.message || err?.message}`,
-        })
-      );
+      if (!isCurrent()) return;
+      answer = await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 });
+    }
+    if (!answer?.started) throw new Error(answer?.message || "The page did not accept the prompt.");
+  } catch (error) {
+    if (isCurrent()) {
+      pendingPrompts.delete(requestId);
+      fail(`Browser tab ${tabId}: ${error?.message || error}`);
     }
   }
 }
@@ -454,14 +501,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     message.type === "prompt_needs_human" ||
     message.type === "prompt_error"
   ) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    const entry = pendingPrompts.get(message.request_id);
+    if (entry && sender.tab?.id === entry.tabId && sender.frameId === 0 && entry.socket === ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(message));
-    } else {
-      if (wsOutbox.length < 100) {
-        wsOutbox.push(message);
-      }
-      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-        void connectWebSocket();
+      if (["prompt_done", "prompt_needs_human", "prompt_error"].includes(message.type)) {
+        pendingPrompts.delete(message.request_id);
       }
     }
     return false;

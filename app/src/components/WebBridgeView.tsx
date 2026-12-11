@@ -554,6 +554,22 @@ export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
                 placeholder="Response CSS Selectors (comma-separated)"
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-slate-200"
               />
+              {([
+                ["attachment_button_selectors", t.bridgeAttachmentButton],
+                ["attachment_input_selectors", t.bridgeAttachmentInput],
+                ["attachment_ready_selectors", t.bridgeAttachmentReady],
+              ] as const).map(([field, label]) => (
+                <label key={field} className="block space-y-1">
+                  <span className="text-slate-300">{label}</span>
+                  <input
+                    dir="ltr"
+                    aria-label={label}
+                    value={(adapterForm[field] ?? []).join(", ")}
+                    onChange={(e) => setAdapterForm({ ...adapterForm, [field]: [e.target.value] })}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-slate-200"
+                  />
+                </label>
+              ))}
               <button
                 onClick={() => void handleSaveAdapter()}
                 disabled={busy}

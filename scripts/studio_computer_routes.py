@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
+from command_runner import stream_action_output
 from computer_agent import (
     QUICK_APPS,
     ComputerUseManager,
@@ -125,6 +127,28 @@ def create_computer_router(computer_manager: ComputerUseManager, media_root: Pat
             return await computer_manager.approve_action(action_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/computer/actions/{action_id}/output")
+    async def api_computer_action_output(action_id: str) -> Any:
+        from fastapi.responses import StreamingResponse
+
+        if computer_manager.get_action(action_id) is None:
+            raise HTTPException(status_code=404, detail="Computer action not found.")
+
+        async def sse_events() -> Any:
+            async for event in stream_action_output(action_id, computer_manager.get_action):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            sse_events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        )
+
+    @router.post("/api/computer/actions/{action_id}/cancel")
+    def api_computer_cancel(action_id: str) -> dict[str, Any]:
+        try:
+            return computer_manager.cancel_action(action_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/api/computer/actions/{action_id}/reject")
     def api_computer_reject(action_id: str) -> dict[str, Any]:

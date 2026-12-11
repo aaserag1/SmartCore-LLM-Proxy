@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import {
-  Command,
   Cpu,
   FolderOpen,
   Globe,
+  House,
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
@@ -13,6 +13,7 @@ import {
   Plug,
   Puzzle,
   Radio,
+  Search,
   Settings,
   Video,
   X,
@@ -27,7 +28,9 @@ import { KeyVaultView } from "./components/KeyVaultView";
 import { MediaStudioView } from "./components/MediaStudioView";
 import { QuickExtensionDrawer } from "./components/QuickExtensionDrawer";
 import { SettingsView } from "./components/SettingsView";
+import { StudioHome } from "./components/StudioHome";
 import { WebBridgeView } from "./components/WebBridgeView";
+import { Badge, Button, IconButton, Skeleton, StatusDot, gatewayTone } from "./components/ui";
 import { STRINGS } from "./i18n";
 import type {
   BridgeStatusResponse,
@@ -46,7 +49,8 @@ import type {
 } from "./types";
 
 export function App() {
-  const [tab, setTab] = useState<TabId>("dashboard");
+  const [tab, setTab] = useState<TabId>("home");
+  const [chatEntry, setChatEntry] = useState<{ conversationId?: string | null; workspacePickerRequest: number }>();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -167,19 +171,36 @@ export function App() {
     if (res.recent_folders) setRecentWorkspaces(res.recent_folders);
   };
 
-  const handleOpenFolderFromDashboard = async (folderPath?: string) => {
-    if (folderPath) {
-      await handleAttachWorkspace(folderPath).catch(() => undefined);
-      setTab("chat");
+  const navigate = (next: TabId) => {
+    if (next !== tab) setChatEntry(undefined);
+    setTab(next);
+    setMobileNavOpen(false);
+  };
+
+  const openChat = (conversationId?: string | null, pickWorkspace = false) => {
+    setChatEntry((entry) => ({
+      conversationId,
+      workspacePickerRequest: pickWorkspace ? (entry?.workspacePickerRequest ?? 0) + 1 : 0,
+    }));
+    setTab("chat");
+  };
+
+  const handleOpenFolderInChat = async (folderPath?: string, startNew = false) => {
+    const pickFolder = window.smartcoreDesktop?.selectFolder;
+    const conversationId = startNew ? null : undefined;
+    if (!folderPath && !pickFolder) {
+      openChat(conversationId, true);
       return;
     }
-    if (window.smartcoreDesktop?.selectFolder) {
-      const picked = await window.smartcoreDesktop.selectFolder();
-      if (picked) {
-        await handleAttachWorkspace(picked).catch(() => undefined);
-      }
+    try {
+      const picked = folderPath ?? await pickFolder?.();
+      if (!picked) return;
+      await handleAttachWorkspace(picked);
+      setApiError(null);
+      openChat(conversationId);
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : t.couldNotOpenFolder);
     }
-    setTab("chat");
   };
 
   const configuredKeyCount =
@@ -191,12 +212,7 @@ export function App() {
     icon: typeof LayoutDashboard;
     badge?: string;
   }> = [
-    {
-      id: "dashboard",
-      label: t.navDashboard,
-      icon: LayoutDashboard,
-      badge: health?.gateway.status === "running" ? "LIVE" : undefined,
-    },
+    { id: "home", label: t.navHome, icon: House },
     {
       id: "chat",
       label: t.navChat,
@@ -216,6 +232,7 @@ export function App() {
     },
     { id: "images", label: t.navImages, icon: ImageIcon },
     { id: "videos", label: t.navVideos, icon: Video },
+    { id: "dashboard", label: t.navGatewayStats, icon: LayoutDashboard },
     {
       id: "keys",
       label: t.navKeys,
@@ -227,10 +244,10 @@ export function App() {
   ];
 
   const navGroups = [
-    { label: t.navGroupWorkspace, ids: ["dashboard", "chat"] as TabId[] },
+    { label: t.navGroupWorkspace, ids: ["home", "chat"] as TabId[] },
     { label: t.navGroupTools, ids: ["computer", "browser", "bridge"] as TabId[] },
     { label: t.navGroupStudio, ids: ["images", "videos"] as TabId[] },
-    { label: t.navGroupManage, ids: ["keys", "integrations", "settings"] as TabId[] },
+    { label: t.navGroupManage, ids: ["dashboard", "keys", "integrations", "settings"] as TabId[] },
   ];
 
   const defaultSettings: StudioSettings = health?.settings ?? {
@@ -242,6 +259,15 @@ export function App() {
   };
 
   const activeNav = navItems.find((n) => n.id === tab);
+  const gatewayLabel = (status: string | undefined) =>
+    status === "running"
+      ? t.gatewayRunning
+      : status === "starting"
+        ? t.gatewayStarting
+        : status === "error"
+          ? t.gatewayError
+          : t.gatewayStopped;
+
   const shortcutLabel =
     window.smartcoreDesktop?.platform === "darwin" || navigator.platform.toLowerCase().includes("mac")
       ? "⌘K"
@@ -259,38 +285,32 @@ export function App() {
       )}
 
       <aside
+        id="studio-navigation"
         aria-label={t.mobileMenu}
-        className={`app-sidebar fixed inset-y-0 start-0 z-50 flex w-[18rem] max-w-[86vw] shrink-0 flex-col border-e p-4 transition-transform duration-200 lg:sticky lg:top-0 lg:h-dvh lg:max-w-none lg:translate-x-0 ${
-          mobileNavOpen ? "translate-x-0" : lang === "ar" ? "translate-x-full" : "-translate-x-full"
+        className={`app-sidebar fixed inset-y-0 start-0 z-50 flex w-60 max-w-[86vw] shrink-0 flex-col border-e px-3 pb-3 pt-4 transition-transform duration-200 lg:visible lg:sticky lg:top-0 lg:h-dvh lg:max-w-none lg:translate-x-0 ${
+          mobileNavOpen ? "translate-x-0" : "invisible -translate-x-full rtl:translate-x-full lg:rtl:translate-x-0"
         }`}
       >
-        <div className="mb-7 flex items-center justify-between gap-3 px-1">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-300 to-cyan-400 text-slate-950 shadow-lg shadow-emerald-500/15 ring-1 ring-white/20">
-              <Cpu className="h-5 w-5" />
+        <div className="mb-6 flex items-center justify-between gap-2 px-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="grid h-7 w-7 shrink-0 place-items-center rounded-md border border-line-strong bg-surface-2 text-accent">
+              <Cpu className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-bold tracking-tight text-white">SmartCore Studio</h1>
-              <p className="mt-0.5 line-clamp-1 text-[11px] leading-4 text-slate-500">{t.brandSubtitle}</p>
+              <div className="truncate text-[13px] font-semibold tracking-tight text-fg">SmartCore Studio</div>
+              <p className="truncate text-[11px] leading-4 text-fg-subtle">{t.brandSubtitle}</p>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label={t.closeMenu}
-            onClick={() => setMobileNavOpen(false)}
-            className="rounded-xl p-2 text-slate-400 transition hover:bg-white/5 hover:text-white lg:hidden"
-          >
+          <IconButton label={t.closeMenu} onClick={() => setMobileNavOpen(false)} className="lg:hidden">
             <X className="h-4 w-4" />
-          </button>
+          </IconButton>
         </div>
 
-        <nav aria-label={t.mobileMenu} className="min-h-0 flex-1 space-y-6 overflow-y-auto px-1">
+        <nav aria-label={t.mobileMenu} className="min-h-0 flex-1 space-y-5 overflow-y-auto px-2">
           {navGroups.map((group) => (
             <section key={group.label}>
-              <h2 className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-600">
-                {group.label}
-              </h2>
-              <div className="space-y-1">
+              <h2 className="mb-1 px-2 text-[11px] font-medium text-fg-subtle">{group.label}</h2>
+              <div className="space-y-px">
                 {navItems.filter((item) => group.ids.includes(item.id)).map((item) => {
                   const Icon = item.icon;
                   const active = tab === item.id;
@@ -299,22 +319,17 @@ export function App() {
                       key={item.id}
                       type="button"
                       aria-current={active ? "page" : undefined}
-                      onClick={() => {
-                        setTab(item.id);
-                        setMobileNavOpen(false);
-                      }}
-                      className={`nav-link flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium ${
-                        active ? "nav-link-active" : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-100"
+                      onClick={() => navigate(item.id)}
+                      className={`nav-link flex w-full items-center justify-between rounded-md px-2 text-[13px] ${
+                        active ? "nav-link-active font-medium" : "text-fg-muted hover:bg-surface hover:text-fg"
                       }`}
                     >
-                      <span className="flex min-w-0 items-center gap-3">
-                        <Icon className={`h-[17px] w-[17px] shrink-0 ${active ? "text-emerald-300" : "text-slate-500"}`} />
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <Icon className={`h-4 w-4 shrink-0 ${active ? "text-fg" : "text-fg-subtle"}`} />
                         <span className="truncate">{item.label}</span>
                       </span>
                       {item.badge && (
-                        <span className="ms-2 max-w-[74px] truncate rounded-lg border border-white/[0.06] bg-slate-950/70 px-2 py-0.5 text-[10px] font-semibold text-slate-400">
-                          {item.badge}
-                        </span>
+                        <span className="tabular ms-2 max-w-[72px] truncate text-[11px] text-fg-subtle">{item.badge}</span>
                       )}
                     </button>
                   );
@@ -324,109 +339,112 @@ export function App() {
           ))}
         </nav>
 
-        <div className="mt-5 space-y-3 border-t border-white/[0.07] pt-4">
-          <div className="rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3.5">
-            <div className="flex items-center gap-2.5">
-              <span className={`h-2 w-2 rounded-full ${health?.gateway.status === "running" ? "bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.6)]" : health?.gateway.status === "error" ? "bg-rose-400" : "bg-slate-500"}`} />
-              <span className="text-xs font-medium text-slate-200">
-                {health?.gateway.status === "running" ? t.gatewayRunning : health?.gateway.status === "starting" ? t.gatewayStarting : health?.gateway.status === "error" ? t.gatewayError : t.gatewayStopped}
-              </span>
-              <span className="ms-auto text-[10px] text-slate-500">{t.connectedLocal}</span>
-            </div>
-            <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-3 text-[11px]">
-              <span className="text-slate-500">SmartCore v{health?.version ?? "2.0.0"}</span>
-              <span className="max-w-24 truncate rounded-lg bg-emerald-400/10 px-2 py-1 font-medium text-emerald-300">
-                {health?.active_preset ?? "default"}
-              </span>
-            </div>
+        <div className="mt-4 border-t border-line px-2 pt-3">
+          <button
+            type="button"
+            onClick={() => navigate("dashboard")}
+            className="flex w-full items-center gap-2 rounded-md py-1 text-start text-xs text-fg-muted hover:text-fg"
+          >
+            <StatusDot tone={gatewayTone(health?.gateway.status)} pulse={health?.gateway.status === "starting"} />
+            <span className="truncate">{gatewayLabel(health?.gateway.status)}</span>
+            <span className="tabular ms-auto font-mono text-[11px] text-fg-subtle" dir="ltr">
+              :{health?.gateway.port ?? "—"}
+            </span>
+          </button>
+          <div className="mt-1 flex items-center justify-between text-[11px] text-fg-subtle">
+            <span>v{health?.version ?? "2.0.0"}</span>
+            <span className="max-w-28 truncate">{health?.active_preset ?? "default"}</span>
           </div>
         </div>
       </aside>
 
       <div className="flex min-h-dvh min-w-0 flex-1 flex-col">
-        <header className="app-topbar sticky top-0 z-30 flex min-h-[68px] items-center justify-between gap-3 border-b px-4 py-3 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              aria-label={t.mobileMenu}
-              aria-expanded={mobileNavOpen}
-              onClick={() => setMobileNavOpen(true)}
-              className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-white/[0.08] bg-white/[0.03] text-slate-300 transition hover:bg-white/[0.07] lg:hidden"
-            >
-              <Menu className="h-[18px] w-[18px]" />
-            </button>
-            <div className="min-w-0">
-              <div className="hidden text-[10px] font-medium uppercase tracking-[0.14em] text-slate-500 sm:block">
-                SmartCore Studio <span className="mx-1 text-slate-700">/</span> {activeNav?.label}
-              </div>
-              <h2 className="truncate text-sm font-semibold text-white sm:mt-1">{activeNav?.label}</h2>
-            </div>
+        <header className="app-topbar sticky top-0 z-30 flex h-[52px] items-center justify-between gap-3 border-b px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <IconButton label={t.mobileMenu} aria-expanded={mobileNavOpen} aria-controls="studio-navigation" onClick={() => setMobileNavOpen(true)} className="lg:hidden">
+              <Menu className="h-4 w-4" />
+            </IconButton>
+            <span className="truncate text-[13px] font-medium text-fg">{activeNav?.label}</span>
             {activeWorkspace && (
-              <button
-                type="button"
-                onClick={() => setTab("chat")}
-                title={activeWorkspace.name}
-                className="hidden max-w-48 items-center gap-1.5 truncate rounded-full border border-emerald-400/15 bg-emerald-400/[0.07] px-3 py-1.5 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-400/[0.12] md:inline-flex"
-              >
-                <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{activeWorkspace.name}</span>
-              </button>
+              <>
+                <span className="hidden text-fg-subtle md:inline">/</span>
+                <button
+                  type="button"
+                  onClick={() => navigate("chat")}
+                  title={activeWorkspace.name}
+                  className="hidden max-w-48 items-center gap-1.5 truncate rounded-md px-1.5 py-1 text-[13px] text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg md:inline-flex"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{activeWorkspace.name}</span>
+                </button>
+              </>
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             {health && (
-              <span className="hidden items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-[11px] text-slate-300 md:inline-flex">
-                <span className={`h-1.5 w-1.5 rounded-full ${health.gateway.status === "running" ? "bg-emerald-400" : health.gateway.status === "error" ? "bg-rose-400" : "bg-slate-500"}`} />
-                {health.gateway.status === "running" ? t.gatewayRunning : health.gateway.status === "starting" ? t.gatewayStarting : health.gateway.status === "error" ? t.gatewayError : t.gatewayStopped}
-              </span>
+              <div className="hidden sm:block lg:hidden">
+                <Badge tone={gatewayTone(health.gateway.status)} dot>
+                  {gatewayLabel(health.gateway.status)}
+                </Badge>
+              </div>
             )}
             <button
               type="button"
               aria-label={t.commandPaletteBtn}
               aria-keyshortcuts="Control+K Meta+K"
               onClick={() => setCmdOpen(true)}
-              className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 text-xs text-slate-300 transition hover:border-white/[0.14] hover:bg-white/[0.06] hover:text-white"
+              className="inline-flex h-8 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-xs text-fg-muted transition-colors hover:border-line-strong hover:text-fg sm:min-w-52"
             >
-              <Command className="h-4 w-4 text-slate-400" />
+              <Search className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t.commandPaletteBtn}</span>
-              <kbd className="hidden rounded-md border border-white/[0.08] bg-black/20 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 lg:inline">{shortcutLabel}</kbd>
+              <kbd className="ms-auto hidden rounded border border-line px-1 text-[10px] text-fg-subtle lg:inline">{shortcutLabel}</kbd>
             </button>
-            <button
-              type="button"
+            <Button
+              size="sm"
+              variant="secondary"
               aria-label={t.quickAddonBtn}
               onClick={() => {
                 setQuickAddonTab("companion");
                 setQuickAddonOpen(true);
               }}
-              className="inline-flex h-10 items-center gap-2 rounded-xl bg-gradient-to-br from-cyan-400 to-emerald-400 px-3 text-xs font-semibold text-slate-950 shadow-lg shadow-emerald-500/10 transition hover:brightness-110 active:scale-[0.98] sm:px-3.5"
+              icon={<Puzzle className="h-3.5 w-3.5" />}
             >
-              <Puzzle className="h-4 w-4" />
               <span className="hidden sm:inline">{t.quickAddonBtn}</span>
-            </button>
+            </Button>
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1680px] flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6 lg:px-8 lg:py-7">
+        <main className="mx-auto w-full max-w-[1440px] flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8">
           {apiError && (
-            <div role="alert" className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-400/20 bg-rose-400/[0.07] px-4 py-3.5 text-sm text-rose-200">
+            <div role="alert" className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/25 bg-danger/10 px-4 py-3 text-[13px] text-danger">
               <span className="min-w-0">{apiError}</span>
-              <button type="button" onClick={() => void refreshAll()} className="rounded-lg border border-rose-300/20 px-3 py-1.5 text-xs font-semibold transition hover:bg-rose-300/10">
+              <Button size="sm" variant="danger" onClick={() => void refreshAll()}>
                 {t.retryConnection}
-              </button>
+              </Button>
             </div>
           )}
           {!health && !apiError && (
-            <div className="glass-card mx-auto mt-12 max-w-xl rounded-3xl p-8 text-center sm:mt-20">
-              <div className="mx-auto mb-5 grid h-14 w-14 place-items-center rounded-2xl bg-emerald-400/10 text-emerald-300 ring-1 ring-emerald-300/15">
-                <Cpu className="h-6 w-6 animate-pulse" />
+            <div aria-busy="true" aria-label={t.loadingStudio} className="space-y-4">
+              <Skeleton className="h-20 w-full" />
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} className="h-24" />
+                ))}
               </div>
-              <h2 className="text-base font-semibold text-white">SmartCore Studio</h2>
-              <p className="mt-2 text-sm text-slate-400">{t.loadingStudio}</p>
-              <div className="mx-auto mt-6 h-1.5 max-w-48 overflow-hidden rounded-full bg-white/[0.06]">
-                <div className="h-full w-2/3 animate-pulse rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400" />
-              </div>
+              <Skeleton className="h-64 w-full" />
             </div>
+          )}
+
+          {tab === "home" && health && (
+            <StudioHome
+              t={t}
+              lang={lang}
+              recentWorkspaces={recentWorkspaces}
+              onNewChat={() => openChat(null)}
+              onSelectChat={openChat}
+              onOpenProject={(folderPath) => void handleOpenFolderInChat(folderPath, true)}
+            />
           )}
 
           {tab === "dashboard" && health && (
@@ -436,9 +454,6 @@ export function App() {
               activePreset={health.active_preset}
               presets={presets}
               keys={keys}
-              bridgeStatus={bridgeStatus}
-              browserState={browserState}
-              recentWorkspaces={recentWorkspaces}
               stats={stats}
               logs={logs}
               busy={busyGateway}
@@ -451,18 +466,15 @@ export function App() {
               onApplyPreset={(presetName) =>
                 void api.applyPreset(presetName).then(() => refreshAll())
               }
-              onNavigateTab={(next) => setTab(next)}
-              onOpenFolderInChat={(p) => void handleOpenFolderFromDashboard(p)}
-              onOpenQuickAddon={(sub) => {
-                setQuickAddonTab(sub || "companion");
-                setQuickAddonOpen(true);
-              }}
+              onNavigateTab={navigate}
             />
           )}
 
           {tab === "chat" && (
             <ChatView
               t={t}
+              initialConversationId={chatEntry?.conversationId}
+              workspacePickerRequest={chatEntry?.workspacePickerRequest}
               models={health?.models ?? []}
               keyInventory={keys}
               activeWorkspace={activeWorkspace}
@@ -476,7 +488,7 @@ export function App() {
           {tab === "computer" && (
             <ComputerUseView
               t={t}
-              onOpenFolderInChat={(p) => void handleOpenFolderFromDashboard(p)}
+              onOpenFolderInChat={(p) => void handleOpenFolderInChat(p)}
             />
           )}
 
@@ -539,7 +551,7 @@ export function App() {
 
       {/* Command Palette (Ctrl+K) */}
       {cmdOpen && (
-        <div className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-slate-950/70 px-4 pb-8 pt-[12vh] backdrop-blur-sm">
+        <div className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-black/60 px-4 pb-8 pt-[12vh]">
           <button
             type="button"
             aria-label={t.closeMenu}
@@ -551,23 +563,21 @@ export function App() {
             aria-modal="true"
             aria-label={t.commandPaletteBtn}
             onClick={(e) => e.stopPropagation()}
-            className="glass-card relative z-10 w-full max-w-xl rounded-2xl p-4 shadow-2xl sm:p-5"
+            className="relative z-10 w-full max-w-xl overflow-hidden rounded-xl border border-line-strong bg-surface shadow-2xl shadow-black/60"
           >
-            <div className="mb-3 flex items-center gap-2 border-b border-slate-800 pb-2.5">
-              <Command className="h-4 w-4 text-emerald-400" />
+            <div className="flex items-center gap-2.5 border-b border-line px-4 py-3">
+              <Search className="h-4 w-4 text-fg-subtle" />
               <input
                 autoFocus
                 value={cmdQuery}
                 onChange={(e) => setCmdQuery(e.target.value)}
                 placeholder={t.palettePlaceholder}
                 aria-label={t.palettePlaceholder}
-                className="flex-1 bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none"
+                className="flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
               />
-              <button onClick={() => setCmdOpen(false)} className="text-slate-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
+              <kbd className="rounded border border-line px-1.5 text-[10px] text-fg-subtle">Esc</kbd>
             </div>
-            <div className="max-h-72 space-y-1 overflow-y-auto text-xs">
+            <div className="max-h-80 space-y-px overflow-y-auto p-1.5 text-[13px]">
               {navItems
                 .filter((n) => n.label.toLowerCase().includes(cmdQuery.toLowerCase()) || n.id.includes(cmdQuery.toLowerCase()))
                 .map((n) => {
@@ -576,28 +586,29 @@ export function App() {
                     <button
                       key={n.id}
                       onClick={() => {
-                        setTab(n.id);
+                        navigate(n.id);
                         setCmdOpen(false);
                         setCmdQuery("");
                       }}
-                      className="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-slate-200 hover:bg-slate-800/80"
+                      className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-fg-muted hover:bg-surface-2 hover:text-fg"
                     >
                       <span className="flex items-center gap-2.5">
-                        <Icon className="h-4 w-4 text-emerald-400" />
+                        <Icon className="h-4 w-4 text-fg-subtle" />
                         <span>{n.label}</span>
                       </span>
-                      <span className="font-mono text-[10px] text-slate-500">{n.id}</span>
+                      <span className="font-mono text-[10px] text-fg-subtle">{n.id}</span>
                     </button>
                   );
                 })}
+              <div className="mx-2 my-1 border-t border-line" />
               <button
                 onClick={() => {
                   setCmdOpen(false);
-                  void handleOpenFolderFromDashboard();
+                  void handleOpenFolderInChat();
                 }}
-                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-emerald-300 hover:bg-emerald-500/10"
+                className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-fg-muted hover:bg-surface-2 hover:text-fg"
               >
-                <FolderOpen className="h-4 w-4" />
+                <FolderOpen className="h-4 w-4 text-fg-subtle" />
                 <span>{t.openFolderChat}</span>
               </button>
               <button
@@ -606,9 +617,9 @@ export function App() {
                   setQuickAddonTab("install");
                   setQuickAddonOpen(true);
                 }}
-                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-cyan-300 hover:bg-cyan-500/10"
+                className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-fg-muted hover:bg-surface-2 hover:text-fg"
               >
-                <Puzzle className="h-4 w-4" />
+                <Puzzle className="h-4 w-4 text-fg-subtle" />
                 <span>{t.quickExtensionTitle}</span>
               </button>
             </div>

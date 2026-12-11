@@ -1,6 +1,7 @@
 export type Language = "ar" | "en";
 
 export type TabId =
+  | "home"
   | "dashboard"
   | "chat"
   | "computer"
@@ -99,6 +100,24 @@ export interface StatsResponse {
     fallbacks: number;
     total_tokens: number;
   }>;
+  /** Hourly buckets for the rolling 24-hour window, oldest first. */
+  timeline?: Array<{
+    hour: string;
+    requests: number;
+    failures: number;
+    /** Requests that succeeded after a fallback. */
+    fallbacks: number;
+    avg_latency_ms: number;
+  }>;
+  recent_issues?: Array<{
+    timestamp: string;
+    model_group: string;
+    provider: string;
+    status: string;
+    is_fallback: boolean;
+    error_type: string;
+    latency_ms: number;
+  }>;
 }
 
 export interface DoctorCheck {
@@ -151,6 +170,7 @@ export interface ChatMessage {
     workspace_root?: string;
     tool_trace?: Array<{ step: number; tool: string; summary: string }>;
     pending_actions?: WorkspaceAction[];
+    resumed_action_id?: string;
   };
   created_at: string;
 }
@@ -226,6 +246,9 @@ export interface BridgeAdapter {
   send_selectors: string[];
   response_selectors: string[];
   stop_selectors: string[];
+  attachment_input_selectors?: string[];
+  attachment_button_selectors?: string[];
+  attachment_ready_selectors?: string[];
   submit_on_enter: boolean;
   builtin?: boolean;
 }
@@ -327,10 +350,11 @@ export interface WorkspaceAction {
   reason: string;
   preview: string;
   risk_level?: "normal" | "high" | string;
-  status: "pending" | "running" | "executed" | "rejected" | "failed";
+  status: "pending" | "running" | "executed" | "rejected" | "failed" | "cancelled";
   output: string;
   error: string;
   screenshot_url?: string;
+  cancel_requested?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -386,3 +410,11 @@ export interface ComputerStatusResponse {
   actions: WorkspaceAction[];
   last_screenshot_url: string;
 }
+
+export type ActionOutputEvent =
+  | { type: "started" }
+  | { type: "output"; chunks: Array<{ stream: "stdout" | "stderr"; text: string }> }
+  | { type: "exit"; returncode: number | null; cancelled: boolean; timed_out: boolean; duration_s: number }
+  | { type: "final"; action: WorkspaceAction }
+  | { type: "heartbeat" }
+  | { type: "error"; message: string };

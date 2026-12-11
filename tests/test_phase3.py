@@ -16,7 +16,8 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from browser_agent import BrowserSessionManager  # noqa: E402
+from agent_protocol import parse_tool_json  # noqa: E402
+from browser_agent import BrowserSessionManager, _parse_agent_json  # noqa: E402
 import studio_api  # noqa: E402
 from web_bridge import (  # noqa: E402
     BridgeConfigStore,
@@ -29,6 +30,69 @@ from web_bridge import (  # noqa: E402
 
 
 class WebBridgeUnitTests(unittest.TestCase):
+    def test_bridge_history_drops_duplicate_snapshots_without_cutting_json(self) -> None:
+        large_tool = json.dumps({"tool": "write_file", "content": "a" * 1800 + 'text with "quotes" and { braces }'})
+        formatted = format_messages_for_web_chat([
+            {"role": "user", "content": "old question"},
+            *[{"role": "assistant", "content": f"older {i}"} for i in range(5)],
+            {"role": "user", "content": "User request:\nOld task\n\nLocal Machine Snapshot:\nOLD SNAPSHOT"},
+            {"role": "assistant", "content": large_tool},
+            {"role": "user", "content": "User request:\nNew task\n\nLocal Machine Snapshot:\nCURRENT SNAPSHOT"},
+            {"role": "assistant", "content": '{"tool":"capture_screen"}'},
+            {"role": "user", "content": "Tool result (capture_screen)"},
+        ])
+        self.assertEqual(formatted.count("Local Machine Snapshot:"), 1)
+        self.assertNotIn("OLD SNAPSHOT", formatted)
+        self.assertNotIn("old question", formatted)
+        self.assertIn(large_tool, formatted)
+        self.assertIn("[Current Request]\nUser request:\nNew task", formatted)
+        self.assertTrue(formatted.endswith("Tool result (capture_screen)"))
+
+    def test_shared_agent_parser_preserves_first_complete_directive(self) -> None:
+        reply = json.dumps({"tool": "done", "answer": 'Exact text with quotes " and braces }.'})
+        raw = "```json\n" + reply + '\n``` trailing {"tool":"run_terminal","command":"other"}'
+        self.assertEqual(parse_tool_json(raw)["answer"], 'Exact text with quotes " and braces }.')
+        self.assertEqual(parse_tool_json(raw)["tool"], "done")
+        legacy = json.dumps({"action": "click", "selector": '[title="{x}"]'})
+        self.assertEqual(_parse_agent_json(f"text {legacy} trailing")["action"], "click")
+
+    def test_extension_attachment_is_bound_to_its_connection_and_disconnect_is_immediate(self) -> None:
+        async def exercise(root: Path) -> None:
+            browser = BrowserSessionManager(media_dir=root, profile_dir=root / "profile")
+            manager = WebBridgeManager(browser_manager=browser, config_path=root / "bridge.json", project_root=root)
+            sent = asyncio.Queue()
+
+            class Socket:
+                async def send_json(self, payload):
+                    await sent.put(payload)
+
+            await manager.register_connection("primary", Socket())
+            await manager.register_connection("other", Socket())
+            manager.handle_ws_message("primary", {"type": "register_tabs", "image_attachments": True, "tabs": [
+                {"tab_id": "7", "url": "https://gemini.google.com/app"},
+            ]})
+            messages = [{"role": "user", "content": [
+                {"type": "text", "text": "Inspect the screen"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ]}]
+            stream = manager.stream_prompt(requested_model="bridge/ext:7", messages=messages, timeout_s=5)
+            self.assertEqual((await anext(stream))["type"], "meta")
+            reply = asyncio.create_task(anext(stream))
+            packet = await asyncio.wait_for(sent.get(), timeout=1)
+            self.assertEqual(packet["attachment"]["base64"], "iVBORw0KGgo=")
+            self.assertNotIn("base64", packet["prompt"])
+            manager.handle_ws_message("other", {"type": "prompt_done", "request_id": packet["request_id"], "content": "Wrong browser"})
+            await asyncio.sleep(0)
+            self.assertFalse(reply.done())
+            await manager.unregister_connection("primary")
+            result = await asyncio.wait_for(reply, timeout=1)
+            self.assertEqual(result["type"], "error")
+            self.assertIn("disconnected", result["message"])
+            await stream.aclose()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(exercise(Path(folder)))
+
     def test_detect_site_adapter_id(self) -> None:
         self.assertEqual(detect_site_adapter_id("https://chat.deepseek.com/a/chat/s/1"), "deepseek")
         self.assertEqual(detect_site_adapter_id("https://gemini.google.com/app"), "gemini")
@@ -159,6 +223,71 @@ class WebBridgeUnitTests(unittest.TestCase):
 
 
 class PlaywrightPersistentWebChatTests(unittest.TestCase):
+    def test_extension_uses_image_file_and_submits_a_turn_only_once(self) -> None:
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("Playwright is not installed in the validation-only environment")
+
+        async def exercise(root: Path) -> None:
+            browser = BrowserSessionManager(media_dir=root, profile_dir=root / "profile")
+            try:
+                page = await browser._ensure_page(headless=True)
+                await page.set_content("""
+                    <style>textarea { display:block; width:240px; height:40px; }</style>
+                    <div id="answers"><p class="reply">A prior answer</p></div>
+                    <form><textarea id="prompt"></textarea>
+                    <input id="image" type="file" accept="image/png" hidden>
+                    <button type="button" id="send">Send</button></form>
+                """)
+                await page.evaluate("""() => {
+                    window.events = [];
+                    window.submissions = [];
+                    window.chrome = {
+                      runtime: {
+                        onMessage: {addListener(fn) { window.receive = fn; }},
+                        sendMessage(msg) { events.push(msg); return Promise.resolve(); }
+                      },
+                      storage: {
+                        local: {get(_keys, cb) { cb({floatingWidgetEnabled: false}); }},
+                        onChanged: {addListener() {}}
+                      }
+                    };
+                    const textarea = document.getElementById('prompt');
+                    const image = document.getElementById('image');
+                    function submit() {
+                      submissions.push({prompt: textarea.value, imageSize: image.files[0]?.size});
+                      const answer = document.createElement('p');
+                      answer.className = 'reply';
+                      answer.textContent = 'An answer using the attachment';
+                      document.getElementById('answers').append(answer);
+                      setTimeout(() => { textarea.value = ''; }, 700);
+                    }
+                    document.getElementById('send').onclick = submit;
+                    textarea.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+                }""")
+                await page.add_script_tag(path=ROOT / "extension" / "bridge_content.js")
+                await page.evaluate("""() => receive({type: 'bridge_run_prompt', request_id: 'vision',
+                    prompt: 'Inspect the screenshot', timeout_ms: 10000,
+                    adapter: {input_selectors: ['#prompt'], send_selectors: ['#send'], response_selectors: ['.reply']},
+                    attachment: {mime_type:'image/png', base64:'iVBORw0KGgo='}
+                  }, {}, () => {})""")
+                await page.wait_for_function("() => events.some(e => e.type === 'prompt_done')", timeout=10000)
+                self.assertEqual(await page.evaluate("submissions"), [{"prompt": "Inspect the screenshot", "imageSize": 8}])
+                events = await page.evaluate("events")
+                self.assertEqual(events[-1]["content"], "An answer using the attachment")
+                await page.evaluate("""() => {
+                  receive({type: 'bridge_run_prompt', request_id: 'cancel', prompt: 'Do not submit',
+                    adapter: {input_selectors: ['#prompt'], send_selectors: ['#send'], response_selectors: ['.reply']}
+                  }, {}, () => {});
+                  receive({type: 'bridge_cancel_prompt', request_id: 'cancel'}, {}, () => {});
+                }""")
+                await page.wait_for_function("() => document.querySelector('#prompt').value === ''", timeout=2500)
+                self.assertEqual(len(await page.evaluate("submissions")), 1)
+            finally:
+                await browser.close(include_persistent=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp)))
+
     def test_persistent_web_chat_streams_and_stops_on_human_gate(self) -> None:
         if importlib.util.find_spec("playwright") is None:
             self.skipTest("Playwright is not installed in the validation-only environment")

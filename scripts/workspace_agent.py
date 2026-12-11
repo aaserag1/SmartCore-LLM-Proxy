@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 from typing import Any, AsyncIterator, Callable
 import uuid
@@ -19,7 +18,14 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from command_runner import cancel_run, run_command_blocking  # noqa: E402
+from agent_protocol import (  # noqa: E402
+    TOOL_JSON_FORMAT_RULE, ChatInputMessage, WORKSPACE_EDIT_TOOLS, WORKSPACE_READ_TOOLS, describe_tools,
+    parse_tool_json,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+WORKSPACE_COMMAND_TIMEOUT_S = 900
 
 IGNORED_DIRS = {
     ".git",
@@ -440,6 +446,10 @@ class WorkspaceManager:
             items = [a for a in items if a.get("conversation_id") == conversation_id]
         return list(reversed(items))
 
+    def get_action(self, action_id: str) -> dict[str, Any] | None:
+        action = self._actions.get(action_id)
+        return dict(action) if action is not None else None
+
     def propose_action(
         self,
         *,
@@ -531,28 +541,31 @@ class WorkspaceManager:
                 action["output"] = f"Edited {target.relative_to(root).as_posix()} cleanly."
             elif tool_name == "run_command":
                 cmd = str(args.get("command") or "").strip()
-
-                def _exec() -> tuple[int, str]:
-                    completed = subprocess.run(
-                        cmd,
-                        cwd=root,
-                        shell=True,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                    combined = (completed.stdout or "") + (
-                        ("\n[stderr]\n" + completed.stderr) if completed.stderr else ""
-                    )
-                    return completed.returncode, combined.strip()[:12000]
-
-                code, out = await asyncio.to_thread(_exec)
-                action["status"] = "executed" if code == 0 else "failed"
-                action["output"] = f"Exit code {code}\n{out}".strip()
-                if code != 0:
-                    action["error"] = f"Command exited with code {code}."
+                # Streamed live to the UI via command_runner and cancellable, so
+                # long builds/tests get a generous budget instead of 30 seconds.
+                result = await asyncio.to_thread(
+                    run_command_blocking,
+                    cmd,
+                    cwd=root,
+                    shell=True,
+                    timeout_s=WORKSPACE_COMMAND_TIMEOUT_S,
+                    run_id=action_id,
+                )
+                out = result.combined()
+                code = result.returncode
+                if result.cancelled:
+                    action["status"] = "cancelled"
+                    action["output"] = f"Cancelled by user after {result.duration_s}s\n{out}".strip()
+                    action["error"] = "Command was cancelled by the user."
+                elif result.timed_out:
+                    action["status"] = "failed"
+                    action["output"] = f"Timed out after {round(result.duration_s)}s\n{out}".strip()
+                    action["error"] = f"Command timed out after {WORKSPACE_COMMAND_TIMEOUT_S} seconds."
+                else:
+                    action["status"] = "executed" if code == 0 else "failed"
+                    action["output"] = f"Exit code {code}\n{out}".strip()
+                    if code != 0:
+                        action["error"] = f"Command exited with code {code}."
             else:
                 raise ValueError(f"Unknown action tool {tool_name!r}")
         except Exception as exc:
@@ -562,6 +575,15 @@ class WorkspaceManager:
         action["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._save_state()
         return dict(action)
+
+    def cancel_action(self, action_id: str) -> dict[str, Any]:
+        """Stop a running approved command; approve_action records the final state."""
+        action = self._actions.get(action_id)
+        if action is None:
+            raise ValueError(f"Workspace action {action_id!r} not found.")
+        if action["status"] != "running" or not cancel_run(action_id):
+            raise ValueError(f"Workspace action is not a running command (status: {action['status']}).")
+        return {**action, "cancel_requested": True}
 
     def reject_action(self, action_id: str) -> dict[str, Any]:
         action = self._actions.get(action_id)
@@ -575,35 +597,8 @@ class WorkspaceManager:
         return dict(action)
 
 
-def parse_tool_json(raw_text: str) -> dict[str, Any]:
-    """Extract a balanced JSON tool directive from noisy model output.
-
-    Prioritizes actionable tool calls over ``done`` if both appear in the same
-    captured web response.
-    """
-    cleaned = raw_text.strip()
-    decoder = json.JSONDecoder()
-    idx = 0
-    best_dict: dict[str, Any] | None = None
-    while True:
-        start = cleaned.find("{", idx)
-        if start == -1:
-            break
-        try:
-            obj, end_idx = decoder.raw_decode(cleaned, start)
-            if isinstance(obj, dict) and ("tool" in obj or "answer" in obj):
-                if str(obj.get("tool", "")).lower() != "done":
-                    return obj
-                if best_dict is None:
-                    best_dict = obj
-            idx = end_idx
-        except json.JSONDecodeError:
-            idx = start + 1
-    return best_dict or {"tool": "done", "answer": raw_text.strip()}
-
-
 def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
-    return parse_tool_json(raw_text)
+    return parse_tool_json(raw_text, allowed=(*WORKSPACE_READ_TOOLS, *WORKSPACE_EDIT_TOOLS, "run_command", "done"))
 
 
 def _extract_mentioned_files(root: Path, prompt_text: str) -> list[dict[str, Any]]:
@@ -628,34 +623,24 @@ async def run_workspace_chat_turn(
     conversation_id: str,
     history: list[dict[str, str]],
     allow_mutations: bool,
-    llm_runner: Callable[[list[dict[str, str]]], AsyncIterator[dict[str, Any]]],
-    max_steps: int = 6,
+    llm_runner: Callable[[list[ChatInputMessage]], AsyncIterator[dict[str, Any]]],
+    max_steps: int = 12,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run a bounded read/search workspace tool loop, pausing for approval on edits/commands."""
     tree_snapshot = list_workspace_tree(workspace_root, max_entries=120, max_depth=3)
     user_latest = history[-1]["content"] if history else ""
     mentioned = _extract_mentioned_files(workspace_root, user_latest)
 
-    tools_desc = (
-        "Available read tools:\n"
-        '1) {"tool":"list_files","path":"."}\n'
-        '2) {"tool":"search_text","query":"keyword"}\n'
-        '3) {"tool":"read_file","path":"relative/path","start_line":1,"end_line":160}\n'
-    )
+    tools_desc = "Available read tools:\n" + describe_tools(*WORKSPACE_READ_TOOLS)
     if allow_mutations:
         tools_desc += (
-            "Mutating tools (these will pause for explicit user approval inside chat):\n"
-            '4) {"tool":"write_file","path":"relative/path","content":"full text","reason":"why"}\n'
-            '5) {"tool":"edit_file","path":"relative/path","target":"exact old snippet","replacement":"new snippet","reason":"why"}\n'
-            '6) {"tool":"run_command","command":"command to run","reason":"why"}\n'
+            "\nMutating tools (each requires a separate approval):\n" + describe_tools(*WORKSPACE_EDIT_TOOLS, "run_command")
         )
-    tools_desc += (
-        '7) {"tool":"done","answer":"final clear response in user language"}\n'
-    )
+    tools_desc += "\nFinal answer:\n" + describe_tools("done")
 
     system_prompt = (
         "You are SmartCore Local Workspace Agent attached strictly to a user-selected folder.\n"
-        "To call a tool, respond ONLY with ONE JSON object matching one of the schemas below. "
+        f"To call a tool or give the final answer, {TOOL_JSON_FORMAT_RULE}\n"
         "Never invent file contents or command output — read files first with `read_file` or `search_text`. "
         "Once you have enough context or after proposing a mutating action, return `done` or the mutating tool JSON.\n\n"
         + tools_desc
@@ -668,9 +653,9 @@ async def run_workspace_chat_turn(
         else ""
     )
 
-    context_messages: list[dict[str, str]] = [
+    context_messages: list[ChatInputMessage] = [
         {"role": "system", "content": system_prompt},
-        *history[:-1][-6:],
+        *[dict(message) for message in history[:-1][-6:]],
         {
             "role": "user",
             "content": (
@@ -694,6 +679,13 @@ async def run_workspace_chat_turn(
     sent_meta = False
 
     for step in range(1, max_steps + 1):
+        if step == max_steps and tool_trace:
+            context_messages.append(
+                {
+                    "role": "user",
+                    "content": "Final step reached: do NOT call another read tool. Either propose a mutating action (`edit_file`/`write_file`/`run_command`) or return `done` summarizing your findings now.",
+                }
+            )
         step_reply = ""
         step_error = ""
         async for ev in llm_runner(context_messages):
@@ -756,9 +748,9 @@ async def run_workspace_chat_turn(
             try:
                 # Inside the try: model-supplied values like "ten" must not abort the stream.
                 s_line = int(decision.get("start_line") or 1)
-                e_line = int(decision.get("end_line") or 180)
+                e_line = int(decision.get("end_line") or 360)
                 res = read_workspace_file(
-                    workspace_root, rel, start_line=s_line, end_line=e_line, max_chars=9000
+                    workspace_root, rel, start_line=s_line, end_line=e_line, max_chars=16000
                 )
                 summary = f"Read `{res['path']}` (L{res['start_line']}-L{res['end_line']})"
                 obs_json = json.dumps(res, ensure_ascii=False)

@@ -1,29 +1,31 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot,
+  ArrowDown,
+  ArrowUp,
   Check,
-  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
+  Cpu,
   FileCode2,
   Folder,
   FolderOpen,
   Globe,
-  KeyRound,
-  MessageSquarePlus,
-  Menu,
   Monitor,
+  PanelLeft,
+  PanelLeftClose,
   Search,
-  Send,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
+  Square,
+  SquarePen,
   Terminal,
   Trash2,
-  User,
   Wrench,
   X,
-  XCircle,
 } from "lucide-react";
-import { api, getApiBase } from "../api";
+import { api } from "../api";
 import type {
   ChatMessage,
   ConversationDetail,
@@ -34,10 +36,13 @@ import type {
   WorkspaceRecentFolder,
   WorkspaceTreeResponse,
 } from "../types";
-import { Button } from "./ui";
+import { Markdown } from "./Markdown";
+import { Badge, Button, IconButton } from "./ui";
 
 interface ChatViewProps {
   t: Record<string, string>;
+  initialConversationId?: string | null;
+  workspacePickerRequest?: number;
   models: string[];
   keyInventory: KeyInventoryResponse | null;
   activeWorkspace: WorkspaceTreeResponse | null;
@@ -47,8 +52,17 @@ interface ChatViewProps {
   onStatsRefresh: () => void;
 }
 
+const selectClass =
+  "h-8 min-w-0 appearance-none rounded-lg border border-line bg-surface-2 pe-7 ps-2.5 text-xs text-fg transition-colors hover:border-line-strong focus:border-line-strong focus:outline-none";
+
+function isNearBottom(pane: HTMLDivElement): boolean {
+  return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+}
+
 export function ChatView({
   t,
+  initialConversationId,
+  workspacePickerRequest = 0,
   models,
   keyInventory,
   activeWorkspace,
@@ -66,25 +80,37 @@ export function ChatView({
   const [useBrowser, setUseBrowser] = useState(false);
   const [useComputer, setUseComputer] = useState(false);
   const [allowMutations, setAllowMutations] = useState(true);
-  const [showExplorer, setShowExplorer] = useState(true);
+  const [showExplorer, setShowExplorer] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [desktopHistoryOpen, setDesktopHistoryOpen] = useState(true);
+  const [routingOpen, setRoutingOpen] = useState(false);
   const [showPathModal, setShowPathModal] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [previewFile, setPreviewFile] = useState<WorkspaceFileReadResponse | null>(null);
   const [actionsMap, setActionsMap] = useState<Record<string, WorkspaceAction>>({});
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  // Live stdout/stderr of approved shell commands while they run, keyed by action id.
+  const [liveOutput, setLiveOutput] = useState<Record<string, string>>({});
+  const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
   const [input, setInput] = useState("");
   const [streamingText, setStreamingText] = useState("");
   const [streamingTrace, setStreamingTrace] = useState<Array<{ step: number; tool: string; summary: string }>>([]);
   const [streamingPending, setStreamingPending] = useState<WorkspaceAction[]>([]);
   const [streamMeta, setStreamMeta] = useState<Record<string, unknown> | null>(null);
   const [sending, setSending] = useState(false);
+  const [openingChat, setOpeningChat] = useState(initialConversationId !== null);
   const [error, setError] = useState<string | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [atBottom, setAtBottom] = useState(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const selectionRef = useRef(0);
+  const turnInFlight = useRef(false);
+  const approvalInFlight = useRef(false);
 
   const loadActions = async (convId?: string) => {
     if (!convId) return;
+    const selection = selectionRef.current;
     try {
       const [wsRes, pcRes] = await Promise.all([
         api.listWorkspaceActions(convId).catch(() => ({ actions: [] })),
@@ -94,78 +120,131 @@ export function ChatView({
       for (const act of [...wsRes.actions, ...pcRes.actions]) {
         next[act.id] = act;
       }
-      setActionsMap(next);
+      if (selectionRef.current === selection) setActionsMap(next);
     } catch {
       // ignore
     }
   };
 
-  const loadList = async () => {
-    try {
-      const res = await api.listChats();
-      setConversations(res.conversations);
-      if (!activeChat && res.conversations.length > 0) {
-        const detail = await api.getChat(res.conversations[0].id);
-        setActiveChat(detail);
-        const bridgeList = models.filter((m) => m.startsWith("bridge/"));
-        const hasKeys = (keyInventory?.providers ?? []).some((p) => p.configured);
-        if (!hasKeys && bridgeList.length > 0) {
-          setSelectedModel(bridgeList[0]);
-        } else {
-          setSelectedModel(detail.model || models[0] || "smart-core");
-        }
-        void loadActions(detail.id);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.failedToSend);
-    }
-  };
-
   useEffect(() => {
-    void loadList();
+    let active = true;
+    const selection = selectionRef.current;
+    const loadInitialChat = async () => {
+      try {
+        const { conversations: list } = await api.listChats();
+        if (!active) return;
+        setConversations((current) => [...current.filter((chat) => !list.some((item) => item.id === chat.id)), ...list]);
+        if (initialConversationId === null || selectionRef.current !== selection) return;
+        const conversationId = initialConversationId ?? list[0]?.id;
+        if (!conversationId) return;
+        const detail = await api.getChat(conversationId);
+        if (!active || selectionRef.current !== selection) return;
+        setActiveChat(detail);
+        const bridgeModel = models.find((model) => model.startsWith("bridge/"));
+        const hasKeys = keyInventory?.providers.some((provider) => provider.configured);
+        setSelectedModel(!hasKeys && bridgeModel && !initialConversationId
+          ? bridgeModel
+          : detail.model || models[0] || "smart-core");
+        void loadActions(detail.id);
+      } catch (err) {
+        if (active && selectionRef.current === selection) {
+          setError(err instanceof Error ? err.message : t.failedToSend);
+        }
+      } finally {
+        if (active && selectionRef.current === selection) setOpeningChat(false);
+      }
+    };
+    void loadInitialChat();
+    if (initialConversationId === null && !workspacePickerRequest) textareaRef.current?.focus();
+    return () => {
+      active = false;
+      selectionRef.current += 1;
+      abortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeChat?.messages.length, streamingText, streamingTrace.length]);
+    if (workspacePickerRequest) setShowPathModal(true);
+  }, [workspacePickerRequest]);
+
+  // Follow new output only while the user is already at the bottom, and
+  // scroll the message pane itself (never the whole page).
+  const scrollToBottom = (smooth = true) => {
+    const el = scrollRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  };
+  useEffect(() => {
+    if (atBottom) scrollToBottom(false);
+  }, [activeChat?.messages.length, streamingText, streamingTrace.length, streamingPending.length]);
+  useEffect(() => {
+    setAtBottom(true);
+    requestAnimationFrame(() => scrollToBottom(false));
+  }, [activeChat?.id]);
+
+  // Auto-grow the composer up to ~8 lines.
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const pane = scrollRef.current;
+    const previousHeight = pane?.clientHeight;
+    const shouldFollow = pane && isNearBottom(pane);
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
+    if (pane && shouldFollow && pane.clientHeight !== previousHeight) {
+      pane.scrollTop = pane.scrollHeight;
+    }
+  }, [input]);
 
   useEffect(() => {
-    if (!showPathModal && !previewFile) return;
+    if (!historyOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHistoryOpen(false);
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [historyOpen]);
+
+  useEffect(() => {
+    if (!showPathModal && !previewFile && !routingOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setShowPathModal(false);
         setPreviewFile(null);
+        setRoutingOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showPathModal, previewFile]);
+  }, [showPathModal, previewFile, routingOpen]);
 
-  const handleCreateChat = async () => {
+  const handleNewChat = () => {
     if (sending) return;
+    selectionRef.current += 1;
+    setOpeningChat(false);
     setError(null);
-    try {
-      const created = await api.createChat(t.newChat, selectedModel);
-      const detail = await api.getChat(created.id);
-      setConversations((prev) => [created, ...prev]);
-      setActiveChat(detail);
-      setActionsMap({});
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.failedToSend);
-    }
+    setActiveChat(null);
+    setActionsMap({});
+    setInput("");
+    setHistoryOpen(false);
+    textareaRef.current?.focus();
   };
 
   const handleSelectChat = async (id: string) => {
     if (sending) return;
+    const selection = ++selectionRef.current;
     setError(null);
     setHistoryOpen(false);
+    setOpeningChat(true);
     try {
       const detail = await api.getChat(id);
+      if (selectionRef.current !== selection) return;
       setActiveChat(detail);
       if (detail.model) setSelectedModel(detail.model);
       void loadActions(id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.failedToSend);
+      if (selectionRef.current === selection) setError(err instanceof Error ? err.message : t.failedToSend);
+    } finally {
+      if (selectionRef.current === selection) setOpeningChat(false);
     }
   };
 
@@ -226,24 +305,96 @@ export function ChatView({
   };
 
   const handleApproveAction = async (actionId: string) => {
+    if (turnInFlight.current || approvalInFlight.current || !activeChat) return;
+    approvalInFlight.current = true;
+    const selection = selectionRef.current;
+    const chatId = activeChat.id;
+    const computer = isComputerAction(actionId);
+    const proposed = actionsMap[actionId];
+    const isShell = proposed?.tool === "run_command" || proposed?.tool === "run_terminal";
     setBusyActionId(actionId);
     setError(null);
+
+    // Shell commands: show the card as running and stream stdout/stderr into it
+    // while the (long-lived) approve request executes the command.
+    let stream: { controller: AbortController; finished: Promise<void> } | null = null;
+    if (isShell) {
+      setActionsMap((prev) =>
+        prev[actionId] ? { ...prev, [actionId]: { ...prev[actionId], status: "running" } } : prev
+      );
+      setLiveOutput((prev) => ({ ...prev, [actionId]: "" }));
+      const controller = new AbortController();
+      const finished = api
+        .streamActionOutput(
+          computer ? "computer" : "workspace",
+          actionId,
+          (ev) => {
+            if (ev.type !== "output") return;
+            const text = ev.chunks.map((chunk) => chunk.text).join("");
+            setLiveOutput((prev) => {
+              const next = (prev[actionId] ?? "") + text;
+              return {
+                ...prev,
+                [actionId]: next.length > LIVE_OUTPUT_LIMIT ? next.slice(-LIVE_OUTPUT_LIMIT) : next,
+              };
+            });
+          },
+          controller.signal
+        )
+        .catch(() => undefined);
+      stream = { controller, finished };
+    }
+
+    let updated: WorkspaceAction | null = null;
     try {
-      const updated = isComputerAction(actionId)
-        ? await api.approveComputerAction(actionId)
-        : await api.approveWorkspaceAction(actionId);
-      setActionsMap((prev) => ({ ...prev, [updated.id]: updated }));
+      updated = computer ? await api.approveComputerAction(actionId) : await api.approveWorkspaceAction(actionId);
+      const result = updated;
+      setActionsMap((prev) => ({ ...prev, [result.id]: result }));
       if (activeWorkspace?.root) {
-        await onAttachWorkspace(activeWorkspace.root);
+        void onAttachWorkspace(activeWorkspace.root).catch(() => undefined);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : t.approveActionFailed);
+      void loadActions(chatId);
     } finally {
+      if (stream) {
+        // Let the last chunks arrive, then close the output stream.
+        await Promise.race([stream.finished, new Promise((resolve) => window.setTimeout(resolve, 1500))]);
+        stream.controller.abort();
+        setLiveOutput((prev) => omitKey(prev, actionId));
+      }
+      setStoppingIds((prev) => omitKey(prev, actionId));
+      approvalInFlight.current = false;
       setBusyActionId(null);
+    }
+
+    // Auto-continue the agent loop with the structured result. A cancelled or
+    // failed-to-run approval does not continue; the user can still press
+    // "Continue With Result" manually on the card.
+    if (
+      updated &&
+      (updated.status === "executed" || updated.status === "failed") &&
+      selection === selectionRef.current &&
+      updated.conversation_id === chatId
+    ) {
+      await handleSend(updated, true);
+    }
+  };
+
+  const handleStopAction = async (actionId: string) => {
+    if (stoppingIds[actionId]) return;
+    setStoppingIds((prev) => ({ ...prev, [actionId]: true }));
+    try {
+      await (isComputerAction(actionId) ? api.cancelComputerAction(actionId) : api.cancelWorkspaceAction(actionId));
+    } catch (err) {
+      setStoppingIds((prev) => omitKey(prev, actionId));
+      setError(err instanceof Error ? err.message : t.cancelActionFailed);
     }
   };
 
   const handleRejectAction = async (actionId: string) => {
+    if (turnInFlight.current || approvalInFlight.current) return;
+    approvalInFlight.current = true;
     setBusyActionId(actionId);
     setError(null);
     try {
@@ -254,20 +405,35 @@ export function ChatView({
     } catch (err) {
       setError(err instanceof Error ? err.message : t.rejectActionFailed);
     } finally {
+      approvalInFlight.current = false;
       setBusyActionId(null);
     }
   };
 
   const bridgeModels = models.filter((m) => m.startsWith("bridge/"));
   const apiModels = models.filter((m) => !m.startsWith("bridge/"));
-  const configuredProviders =
-    keyInventory?.providers.filter((p) => p.configured) ?? [];
-  const selectedProviderEntry = configuredProviders.find(
-    (p) => p.provider === preferredProvider
-  );
-  const filteredConversations = conversations.filter((conversation) =>
-    conversation.title.toLowerCase().includes(conversationQuery.trim().toLowerCase())
-  );
+  const configuredProviders = keyInventory?.providers.filter((p) => p.configured) ?? [];
+  const selectedProviderEntry = configuredProviders.find((p) => p.provider === preferredProvider);
+  const routingOverridden = Boolean(preferredProvider) || preferredKeyIndex !== null;
+
+  const groupedConversations = useMemo(() => {
+    const q = conversationQuery.trim().toLowerCase();
+    const list = conversations.filter((c) => c.title.toLowerCase().includes(q));
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const startOfYesterday = new Date(startOfToday.getTime() - 86_400_000);
+    const groups: Array<{ label: string; items: ConversationSummary[] }> = [
+      { label: t.chatToday, items: [] },
+      { label: t.chatYesterday, items: [] },
+      { label: t.chatEarlier, items: [] },
+    ];
+    for (const c of list) {
+      const d = new Date(c.updated_at || c.created_at);
+      const idx = d >= startOfToday ? 0 : d >= startOfYesterday ? 1 : 2;
+      groups[idx].items.push(c);
+    }
+    return groups.filter((g) => g.items.length > 0);
+  }, [conversations, conversationQuery, t]);
 
   useEffect(() => {
     if (
@@ -281,12 +447,19 @@ export function ChatView({
     }
   }, [bridgeModels.length, configuredProviders.length]);
 
-  const handleSend = async () => {
-    const text = input.trim();
-    if (!text || sending) return;
+  const handleSend = async (resume?: WorkspaceAction, autoContinue = false) => {
+    const text = resume
+      ? autoContinue
+        ? `${t.autoContinueLabel} ${resume.tool} (${resume.status})`
+        : `${t.continueWithResultBtn} · ${resume.tool}`
+      : input.trim();
+    if (turnInFlight.current || openingChat || !text) return;
+    if (resume ? activeChat?.id !== resume.conversation_id : approvalInFlight.current) return;
+    turnInFlight.current = true;
 
     setError(null);
     setSending(true);
+    setAtBottom(true);
     setStreamingText("");
     setStreamingTrace([]);
     setStreamingPending([]);
@@ -316,12 +489,8 @@ export function ChatView({
         total_tokens: 0,
         created_at: new Date().toISOString(),
       };
-      setInput("");
-      setActiveChat((prev) =>
-        prev
-          ? { ...prev, messages: [...prev.messages, optimisticUser] }
-          : prev
-      );
+      if (!resume) setInput("");
+      setActiveChat((prev) => (prev ? { ...prev, messages: [...prev.messages, optimisticUser] } : prev));
 
       let accumulated = "";
       const controller = new AbortController();
@@ -330,6 +499,7 @@ export function ChatView({
         targetId,
         {
           content: text,
+          resume_action_id: resume?.id,
           model: selectedModel,
           preferred_provider: preferredProvider || null,
           preferred_key_index: preferredKeyIndex,
@@ -383,6 +553,7 @@ export function ChatView({
         setError(err instanceof Error ? err.message : t.failedToSend);
       }
     } finally {
+      turnInFlight.current = false;
       abortRef.current = null;
       setStreamingText("");
       setStreamingTrace([]);
@@ -392,125 +563,190 @@ export function ChatView({
     }
   };
 
+  const continueWithResult = (act: WorkspaceAction) => {
+    void handleSend(act);
+  };
+
+  const isEmpty =
+    !activeChat || (activeChat.messages.length === 0 && !sending && !streamingText && streamingTrace.length === 0);
+  const showStreaming = sending && activeChat;
+  const resumedActions = new Set(activeChat?.messages
+    .filter((message) => message.role === "assistant" && message.meta?.resumed_action_id)
+    .map((message) => message.meta?.resumed_action_id));
+
   return (
-    <div className="relative grid h-[calc(100dvh-8rem)] min-h-[540px] grid-cols-1 gap-4 lg:grid-cols-12">
+    <div className="relative -mx-4 -my-6 flex h-[calc(100dvh-52px)] min-h-[440px] sm:-mx-6 lg:-mx-8">
       {historyOpen && (
         <button
           type="button"
           aria-label={t.closeMenu}
           onClick={() => setHistoryOpen(false)}
-          className="fixed inset-0 z-40 bg-slate-950/70 backdrop-blur-sm lg:hidden"
+          className="fixed inset-0 z-40 bg-black/60 lg:hidden"
         />
       )}
-      {/* Conversation rail: docked on desktop, accessible as a drawer on mobile. */}
+
+      {/* ── Conversation rail ─────────────────────────────────────────── */}
       <aside
+        id="conversation-history"
         aria-label={t.chatHistory}
-        className={`glass-card flex flex-col gap-3 overflow-hidden rounded-2xl p-3 lg:col-span-3 ${
-          historyOpen ? "fixed inset-y-3 start-3 z-50 w-[min(88vw,22rem)]" : "hidden"
-        } lg:relative lg:inset-auto lg:z-auto lg:flex lg:w-auto`}
+        className={`w-60 shrink-0 flex-col border-e border-line bg-surface ${
+          historyOpen ? "fixed inset-y-0 start-0 z-50 flex w-[min(86vw,18rem)]" : "hidden"
+        } lg:relative lg:z-auto ${desktopHistoryOpen ? "lg:flex" : "lg:hidden"}`}
       >
-        <Button
-          variant="primary"
-          className="w-full"
-          icon={<MessageSquarePlus className="h-4 w-4" />}
-          onClick={() => {
-            setHistoryOpen(false);
-            void handleCreateChat();
-          }}
-        >
-          {t.newChat}
-        </Button>
-
-        {/* Workspace Folder Section */}
-        <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-2.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-              <FolderOpen className="h-3.5 w-3.5" />
-              {t.workspaceFolder}
-            </span>
-            <div className="flex items-center gap-1">
-              {activeWorkspace && (
-                <button
-                  onClick={() => setShowExplorer((v) => !v)}
-                  className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
-                >
-                  {showExplorer ? t.hideFiles : t.showFiles}
-                </button>
-              )}
-              <button
-                onClick={() => void handlePickFolder()}
-                className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
-              >
-                {activeWorkspace ? t.switchFolder : t.selectFolder}
-              </button>
-            </div>
+        <div className="space-y-3 p-3.5">
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="primary"
+              className="flex-1 justify-start"
+              icon={<SquarePen className="h-4 w-4" />}
+              onClick={handleNewChat}
+              disabled={sending}
+            >
+              {t.newChat}
+            </Button>
+            <IconButton label={t.closeMenu} onClick={() => setHistoryOpen(false)} className="lg:hidden">
+              <PanelLeftClose className="h-4 w-4 rtl:-scale-x-100" />
+            </IconButton>
+            <IconButton label={t.closeMenu} onClick={() => setDesktopHistoryOpen(false)} className="hidden lg:inline-flex">
+              <PanelLeftClose className="h-4 w-4 rtl:-scale-x-100" />
+            </IconButton>
           </div>
+          <label className="flex h-9 items-center gap-2 rounded-lg border border-line bg-canvas px-2.5 text-fg-muted focus-within:border-line-strong">
+            <Search className="h-3.5 w-3.5 shrink-0" />
+            <input
+              type="search"
+              aria-label={t.chatSearchPlaceholder}
+              value={conversationQuery}
+              onChange={(event) => setConversationQuery(event.target.value)}
+              placeholder={t.chatSearchPlaceholder}
+              className="min-w-0 flex-1 bg-transparent text-xs text-fg placeholder:text-fg-subtle focus:outline-none"
+            />
+          </label>
+        </div>
 
+        <nav aria-label={t.chatHistory} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 pb-3">
+          {groupedConversations.length === 0 ? (
+            <p className="px-3 py-6 text-center text-xs text-fg-muted">{conversationQuery ? t.noConversationsMatch : t.noRecentChats}</p>
+          ) : (
+            groupedConversations.map((group) => (
+              <section key={group.label}>
+                <h3 className="mb-1 px-2.5 text-[11px] font-medium text-fg-subtle">{group.label}</h3>
+                <ul className="space-y-px">
+                  {group.items.map((conv) => {
+                    const active = conv.id === activeChat?.id;
+                    return (
+                      <li
+                        key={conv.id}
+                        className={`group relative flex items-center rounded-md transition-colors ${
+                          active ? "bg-surface-2 text-fg" : "text-fg-muted hover:bg-surface hover:text-fg"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          aria-current={active ? "page" : undefined}
+                          onClick={() => void handleSelectChat(conv.id)}
+                          className="min-w-0 flex-1 truncate px-2.5 py-1.5 text-start text-[13px]"
+                        >
+                          {conv.title}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`${t.deleteChat}: ${conv.title}`}
+                          title={t.deleteChat}
+                          onClick={() => void handleDeleteChat(conv.id)}
+                          className="me-1 grid h-6 w-6 shrink-0 place-items-center rounded text-fg-subtle transition hover:bg-danger/10 hover:text-danger sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ))
+          )}
+        </nav>
+
+        {/* Workspace folder */}
+        <div className="border-t border-line p-3">
           {activeWorkspace ? (
-            <div className="mt-2 space-y-2">
-              <div className="flex items-center justify-between gap-1 rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-1">
-                <div className="min-w-0">
-                  <div className="truncate font-semibold text-slate-100">{activeWorkspace.name}</div>
-                  <div dir="ltr" className="truncate font-mono text-[10px] text-slate-400">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <FolderOpen className="h-4 w-4 shrink-0 text-accent" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13px] font-medium text-fg">{activeWorkspace.name}</div>
+                  <div dir="ltr" className="truncate text-start font-mono text-[10px] text-fg-subtle">
                     {activeWorkspace.root}
                   </div>
                 </div>
-                <button
-                  onClick={onClearWorkspace}
-                  title={t.closeFolder}
-                  className="text-slate-400 hover:text-rose-300"
-                >
+                <IconButton label={t.closeFolder} onClick={onClearWorkspace} className="h-6 w-6">
                   <X className="h-3.5 w-3.5" />
-                </button>
+                </IconButton>
               </div>
-
-              <label className="flex items-center gap-2 text-[11px] text-slate-300">
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-fg-muted">
                 <input
                   type="checkbox"
                   checked={allowMutations}
                   onChange={(e) => setAllowMutations(e.target.checked)}
-                  className="accent-emerald-500"
+                  className="accent-[var(--color-accent)]"
                 />
-                <span className="truncate">
-                  {allowMutations ? t.allowMutationsLabel : t.readOnlyFolderLabel}
-                </span>
+                <span className="truncate">{allowMutations ? t.allowMutationsLabel : t.readOnlyFolderLabel}</span>
               </label>
-
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowExplorer((v) => !v)}
+                  aria-expanded={showExplorer}
+                  className="inline-flex flex-1 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-fg-muted hover:bg-surface hover:text-fg"
+                >
+                  <ChevronDown className={`h-3 w-3 transition-transform ${showExplorer ? "" : "-rotate-90 rtl:rotate-90"}`} />
+                  {t.filesLabel}
+                  <span className="tabular text-fg-subtle">{activeWorkspace.entries.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePickFolder()}
+                  className="rounded-md px-1.5 py-1 text-[11px] text-fg-muted hover:bg-surface hover:text-fg"
+                >
+                  {t.switchFolder}
+                </button>
+              </div>
               {showExplorer && (
-                <div className="max-h-40 space-y-0.5 overflow-y-auto rounded-lg border border-slate-800/80 bg-slate-950 p-1.5 font-mono text-[11px]">
-                  {activeWorkspace.entries.slice(0, 120).map((entry) => (
+                <div dir="ltr" className="max-h-56 overflow-y-auto rounded-md border border-line bg-surface py-1 font-mono text-[11px]">
+                  {activeWorkspace.entries.slice(0, 160).map((entry) => (
                     <div
                       key={entry.path}
-                      style={{ paddingInlineStart: `${entry.depth * 10 + 4}px` }}
-                      className="flex items-center justify-between gap-1 rounded px-1 py-0.5 text-slate-300 hover:bg-slate-800/80"
+                      style={{ paddingLeft: `${entry.depth * 12 + 6}px` }}
+                      className="group flex items-center gap-1 pe-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           if (entry.kind === "file") {
-                            setInput((prev) =>
-                              prev ? `${prev} @${entry.path} ` : `@${entry.path} `
-                            );
+                            setInput((prev) => (prev ? `${prev} @${entry.path} ` : `@${entry.path} `));
+                            textareaRef.current?.focus();
                           }
                         }}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-start"
+                        className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
                         title={entry.kind === "file" ? `${t.insertFile}: @${entry.path}` : entry.path}
                       >
                         {entry.kind === "dir" ? (
-                          <Folder className="h-3 w-3 shrink-0 text-amber-300" />
+                          <Folder className="h-3 w-3 shrink-0 text-fg-subtle" />
                         ) : (
-                          <FileCode2 className="h-3 w-3 shrink-0 text-cyan-300" />
+                          <FileCode2 className="h-3 w-3 shrink-0 text-fg-subtle" />
                         )}
                         <span className="truncate">{entry.name}</span>
                       </button>
                       {entry.kind === "file" && (
                         <button
+                          type="button"
                           onClick={() =>
                             void api
                               .readWorkspaceFile(activeWorkspace.root, entry.path)
                               .then(setPreviewFile)
                               .catch((err) => setError(String(err)))
                           }
-                          className="shrink-0 text-[10px] text-slate-500 hover:text-cyan-300"
+                          className="shrink-0 rounded px-1 text-[10px] text-fg-subtle opacity-0 hover:text-fg group-hover:opacity-100"
                         >
                           {t.viewFile}
                         </button>
@@ -521,95 +757,47 @@ export function ChatView({
               )}
             </div>
           ) : (
-            <p className="mt-1.5 text-[11px] leading-snug text-slate-500">
-              {t.noFolderAttached}
-            </p>
+            <button
+              type="button"
+              onClick={() => void handlePickFolder()}
+              className="flex w-full items-start gap-2.5 rounded-md p-2 text-start hover:bg-surface"
+            >
+              <FolderOpen className="mt-0.5 h-4 w-4 shrink-0 text-fg-subtle" />
+              <span className="min-w-0">
+                <span className="block text-[13px] text-fg">{t.selectFolder}</span>
+                <span className="mt-0.5 block text-[11px] leading-snug text-fg-subtle">{t.noFolderAttached}</span>
+              </span>
+            </button>
           )}
-        </div>
-
-        {/* Conversations List */}
-        <label className="flex h-10 shrink-0 items-center gap-2 rounded-xl border border-white/[0.07] bg-slate-950/45 px-3 text-slate-500 focus-within:border-emerald-300/25">
-          <Search className="h-4 w-4 shrink-0" />
-          <input
-            type="search"
-            aria-label={t.chatHistory}
-            value={conversationQuery}
-            onChange={(event) => setConversationQuery(event.target.value)}
-            placeholder={t.chatSearchPlaceholder}
-            className="min-w-0 flex-1 bg-transparent text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none"
-          />
-        </label>
-        <div role="list" aria-label={t.chatHistory} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-          {filteredConversations.length === 0 ? (
-            <p className="px-3 py-4 text-center text-xs text-slate-500">{t.noConversationsMatch}</p>
-          ) : filteredConversations.map((conv) => {
-            const active = conv.id === activeChat?.id;
-            return (
-              <div
-                key={conv.id}
-                role="listitem"
-                className={`group flex items-center justify-between rounded-xl px-3 py-2 text-sm transition ${
-                  active
-                    ? "bg-slate-800 text-white"
-                    : "text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
-                }`}
-              >
-                <button
-                  type="button"
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => void handleSelectChat(conv.id)}
-                  className="min-w-0 flex-1 truncate text-start"
-                >
-                  {conv.title}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`${t.deleteChat}: ${conv.title}`}
-                  onClick={() => void handleDeleteChat(conv.id)}
-                  title={t.deleteChat}
-                  className="ms-2 rounded-lg p-1 text-slate-500 transition hover:bg-rose-400/10 hover:text-rose-300 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            );
-          })}
         </div>
       </aside>
 
-      {/* Main conversation canvas */}
-      <section className="glass-card flex min-h-0 flex-col overflow-hidden rounded-2xl lg:col-span-9">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.07] bg-slate-950/[0.18] px-3 py-3 text-xs sm:px-4 sm:py-3.5">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            <button
-              type="button"
-              aria-label={t.chatHistory}
-              aria-expanded={historyOpen}
-              onClick={() => setHistoryOpen(true)}
-              className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-white/[0.08] bg-white/[0.03] text-slate-300 transition hover:bg-white/[0.07] lg:hidden"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-            <div className="min-w-0">
-              <h2 className="truncate text-sm font-semibold text-slate-100">{activeChat?.title || t.newChat}</h2>
-              <p className="mt-1 inline-flex max-w-full items-center gap-1.5 truncate rounded-lg border border-white/[0.06] bg-white/[0.025] px-2 py-0.5 text-[10px] font-medium text-slate-400">
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${selectedModel.startsWith("bridge/") ? "bg-cyan-300" : "bg-emerald-300"}`} />
-                <span className="truncate">{selectedModel}</span>
-              </p>
-            </div>
-          </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-            <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="text-slate-400">{t.modelGroup}:</span>
+      {/* ── Conversation ──────────────────────────────────────────────── */}
+      <section className="relative flex min-w-0 flex-1 flex-col bg-canvas">
+        <header className="flex h-13 shrink-0 items-center gap-1.5 border-b border-line px-2.5 sm:gap-2.5 sm:px-5">
+          <IconButton label={t.chatHistory} aria-expanded={historyOpen} aria-controls="conversation-history" onClick={() => setHistoryOpen(true)} className="shrink-0 lg:hidden">
+            <PanelLeft className="h-4 w-4 rtl:-scale-x-100" />
+          </IconButton>
+          {!desktopHistoryOpen && (
+            <IconButton label={t.chatHistory} aria-expanded={desktopHistoryOpen} aria-controls="conversation-history" onClick={() => setDesktopHistoryOpen(true)} className="hidden shrink-0 lg:inline-flex">
+              <PanelLeft className="h-4 w-4 rtl:-scale-x-100" />
+            </IconButton>
+          )}
+          <IconButton label={t.newChat} onClick={handleNewChat} disabled={sending} className={`shrink-0 ${desktopHistoryOpen ? "lg:hidden" : ""}`}>
+            <SquarePen className="h-4 w-4" />
+          </IconButton>
+          <h2 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-fg"><bdi>{activeChat?.title || t.newChat}</bdi></h2>
+
+          <label className="relative inline-flex items-center">
+            <span className="sr-only">{t.modelGroup}</span>
             <select
               aria-label={t.modelGroup}
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
-              className="min-h-9 min-w-0 max-w-[48vw] rounded-xl border border-white/[0.09] bg-slate-950/75 px-3 py-2 text-xs text-slate-100 transition focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 sm:max-w-52"
+              className={`${selectClass} max-w-[35vw] font-medium sm:max-w-56`}
             >
               {bridgeModels.length > 0 && (
-                <optgroup label={`🌐 ${t.bridgeModelsGroup}`}>
+                <optgroup label={t.bridgeModelsGroup}>
                   {bridgeModels.map((m) => (
                     <option key={m} value={m}>
                       {m}
@@ -617,367 +805,449 @@ export function ChatView({
                   ))}
                 </optgroup>
               )}
-              <optgroup label={`🔑 ${t.apiModelsGroup}`}>
-                {(apiModels.length > 0 ? apiModels : ["smart-core", "smart-reasoning"]).map(
-                  (m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  )
-                )}
-              </optgroup>
-            </select>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <KeyRound className="h-3.5 w-3.5 text-cyan-400" />
-            <span className="text-slate-400">{t.providerOverride}:</span>
-            <select
-              aria-label={t.providerOverride}
-              value={preferredProvider}
-              onChange={(e) => {
-                setPreferredProvider(e.target.value);
-                setPreferredKeyIndex(null);
-              }}
-              className="min-h-9 min-w-0 max-w-[48vw] rounded-xl border border-white/[0.09] bg-slate-950/75 px-3 py-2 text-xs text-slate-100 transition focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 sm:max-w-52"
-            >
-              <option value="">{t.autoFallback}</option>
-              <option value="web_bridge">{t.webBridgeProvider}</option>
-              {configuredProviders.map((p) => (
-                <option key={p.provider} value={p.provider}>
-                  {p.label} ({p.key_count})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {selectedProviderEntry && selectedProviderEntry.keys.length > 0 && (
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-400">{t.keySlot}:</span>
-              <select
-                aria-label={t.keySlot}
-                value={preferredKeyIndex ?? ""}
-                onChange={(e) =>
-                  setPreferredKeyIndex(e.target.value ? Number(e.target.value) : null)
-                }
-                className="min-h-9 min-w-0 max-w-[48vw] rounded-xl border border-white/[0.09] bg-slate-950/75 px-3 py-2 text-xs text-slate-100 transition focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 sm:max-w-52"
-              >
-                <option value="">{t.autoKey}</option>
-                {selectedProviderEntry.keys.map((k) => (
-                  <option key={k.index} value={k.index}>
-                    #{k.index} ({k.masked})
+              <optgroup label={t.apiModelsGroup}>
+                {(apiModels.length > 0 ? apiModels : ["smart-core", "smart-reasoning"]).map((m) => (
+                  <option key={m} value={m}>
+                    {m}
                   </option>
                 ))}
-              </select>
-            </div>
-          )}
+              </optgroup>
+            </select>
+            <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-fg-subtle" />
+          </label>
 
-          <div className="ms-auto flex items-center gap-1.5">
+          <div className="relative">
             <button
               type="button"
-              aria-pressed={useComputer}
-              onClick={() => {
-                setUseComputer((v) => !v);
-                if (!useComputer) setUseBrowser(false);
-              }}
-              className={`inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                useComputer
-                  ? "border-emerald-300/25 bg-emerald-300/[0.08] text-emerald-200"
-                  : "border-white/[0.08] bg-white/[0.025] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
+              aria-expanded={routingOpen}
+              aria-haspopup="dialog"
+              onClick={() => setRoutingOpen((v) => !v)}
+              title={t.routingTitle}
+              className={`relative grid h-8 w-8 place-items-center rounded-lg border transition-colors ${
+                routingOpen || routingOverridden
+                  ? "border-line-strong bg-surface-2 text-fg"
+                  : "border-transparent text-fg-muted hover:border-line hover:bg-surface-2 hover:text-fg"
               }`}
             >
-              <Monitor className="h-3.5 w-3.5" />
-              {t.useComputerTool}
+              <SlidersHorizontal className="h-4 w-4" />
+              {routingOverridden && <span className="absolute -end-0.5 -top-0.5 h-2 w-2 rounded-full bg-accent ring-2 ring-canvas" />}
             </button>
-            <button
-              type="button"
-              aria-pressed={useBrowser}
-              onClick={() => {
-                setUseBrowser((v) => !v);
-                if (!useBrowser) setUseComputer(false);
-              }}
-              className={`inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                useBrowser
-                  ? "border-cyan-300/25 bg-cyan-300/[0.08] text-cyan-200"
-                  : "border-white/[0.08] bg-white/[0.025] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-              }`}
-            >
-              <Globe className="h-3.5 w-3.5" />
-              {t.useBrowserTool}
-            </button>
+            {routingOpen && (
+              <>
+                <button type="button" aria-label={t.closeMenu} className="fixed inset-0 z-30 cursor-default" onClick={() => setRoutingOpen(false)} />
+                <div
+                  role="dialog"
+                  aria-label={t.routingTitle}
+                  className="absolute end-0 top-10 z-40 w-72 space-y-3 rounded-xl border border-line-strong bg-surface p-3 shadow-2xl shadow-black/50"
+                >
+                  <div className="text-xs font-semibold text-fg">{t.routingTitle}</div>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-fg-muted">{t.providerOverride}</span>
+                    <span className="relative flex items-center">
+                      <select
+                        value={preferredProvider}
+                        onChange={(e) => {
+                          setPreferredProvider(e.target.value);
+                          setPreferredKeyIndex(null);
+                        }}
+                        className={`${selectClass} w-full`}
+                      >
+                        <option value="">{t.autoFallback}</option>
+                        <option value="web_bridge">{t.webBridgeProvider}</option>
+                        {configuredProviders.map((p) => (
+                          <option key={p.provider} value={p.provider}>
+                            {p.label} ({p.key_count})
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-fg-subtle" />
+                    </span>
+                  </label>
+                  {selectedProviderEntry && selectedProviderEntry.keys.length > 0 && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-fg-muted">{t.keySlot}</span>
+                      <span className="relative flex items-center">
+                        <select
+                          value={preferredKeyIndex ?? ""}
+                          onChange={(e) => setPreferredKeyIndex(e.target.value ? Number(e.target.value) : null)}
+                          className={`${selectClass} w-full`}
+                        >
+                          <option value="">{t.autoKey}</option>
+                          {selectedProviderEntry.keys.map((k) => (
+                            <option key={k.index} value={k.index}>
+                              #{k.index} ({k.masked})
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="pointer-events-none absolute end-2 h-3.5 w-3.5 text-fg-subtle" />
+                      </span>
+                    </label>
+                  )}
+                </div>
+              </>
+            )}
           </div>
-          </div>
-        </div>
+        </header>
 
-        <div role="log" aria-live="polite" aria-relevant="additions" className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3 sm:p-5">
-          {!activeChat || (activeChat.messages.length === 0 && !streamingText && streamingTrace.length === 0) ? (
-            <div className="flex h-full flex-col items-center justify-center text-center">
-              <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-gradient-to-br from-emerald-400/15 to-cyan-400/10 text-emerald-200 ring-1 ring-emerald-300/15 shadow-lg shadow-emerald-500/[0.06]">
-                <Bot className="h-7 w-7" />
+        {/* Messages */}
+        <div
+          ref={scrollRef}
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions"
+          onScroll={(e) => setAtBottom(isNearBottom(e.currentTarget))}
+          className={`min-h-0 overflow-y-auto ${isEmpty && !openingChat ? "mt-auto" : "flex-1"}`}
+        >
+          {openingChat ? (
+            <div role="status" className="px-6 py-10 text-center text-sm text-fg-muted">{t.loadingStudio}</div>
+          ) : isEmpty ? (
+            <div className="mx-auto max-w-3xl px-4 pb-5 pt-8 sm:px-6 sm:pb-7">
+              <div className="chat-welcome-icon mb-4 grid h-11 w-11 place-items-center rounded-2xl text-accent">
+                <Sparkles className="h-5 w-5" />
               </div>
-              <h3 className="text-base font-semibold text-white">{t.emptyChatTitle}</h3>
-              <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-400">{t.emptyChatDesc}</p>
-              <div className="mt-4 flex max-w-2xl flex-wrap justify-center gap-2">
+              <h3 className="text-[1.85rem] font-semibold leading-tight text-fg sm:text-4xl">{t.chatWelcome}</h3>
+              <p className="mt-2 max-w-md text-sm leading-relaxed text-fg-muted">{t.chatWelcomeHint}</p>
+              <div className="mt-5 grid gap-2 sm:grid-cols-3">
                 {[t.starterExplain, t.starterSummarize, t.starterPlan].map((prompt) => (
                   <button
                     key={prompt}
                     type="button"
-                    onClick={() => setInput(prompt)}
-                    className="inline-flex min-h-9 items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-start text-[11px] text-slate-300 transition hover:border-emerald-300/20 hover:bg-emerald-300/[0.06] hover:text-emerald-100"
+                    onClick={() => {
+                      setInput(prompt);
+                      textareaRef.current?.focus();
+                    }}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3 py-2.5 text-start text-[13px] leading-snug text-fg-muted transition-colors hover:border-line-strong hover:bg-surface-2 hover:text-fg"
                   >
-                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
-                    {prompt}
+                    <span>{prompt}</span>
+                    <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-fg-subtle rtl:rotate-180" />
                   </button>
                 ))}
               </div>
-              <p className="mt-4 rounded-lg border border-cyan-300/10 bg-cyan-300/[0.04] px-3 py-1.5 text-xs text-cyan-200">
-                {t.chatToolsHint}
-              </p>
             </div>
           ) : (
-            <>
-              {activeChat.messages.map((msg) => (
-                <MessageBubble
+            <div className="mx-auto max-w-3xl space-y-8 px-4 py-7 sm:px-6 sm:py-9">
+              {activeChat?.messages.map((msg) => (
+                <Message
                   key={msg.id}
                   message={msg}
                   t={t}
                   actionsMap={actionsMap}
-                  busyActionId={busyActionId}
+                  actionsDisabled={sending || Boolean(busyActionId)}
+                  resumedActions={resumedActions}
                   onApprove={(id) => void handleApproveAction(id)}
                   onReject={(id) => void handleRejectAction(id)}
-                  onContinueWithResult={(act) =>
-                    setInput(
-                      `Action ${act.tool} (${act.status}) result:\n${(act.output || act.error).slice(0, 1200)}\n\nContinue with next step:`
-                    )
-                  }
+                  onStop={(id) => void handleStopAction(id)}
+                  liveOutput={liveOutput}
+                  stoppingIds={stoppingIds}
+                  onContinueWithResult={continueWithResult}
                 />
               ))}
-              {(streamingText || streamingTrace.length > 0 || streamingPending.length > 0) && (
-                <MessageBubble
+              {showStreaming && (
+                <Message
+                  streaming
                   message={{
                     id: "streaming",
                     conversation_id: activeChat.id,
                     role: "assistant",
-                    content: streamingText || "...",
+                    content: streamingText,
                     model_requested: selectedModel,
-                    model_used: String(streamMeta?.model_used ?? selectedModel),
+                    model_used: String(streamMeta?.model_used ?? ""),
                     provider: String(streamMeta?.provider ?? ""),
                     key_label: String(streamMeta?.key_label ?? ""),
                     is_fallback: streamMeta?.is_fallback ? 1 : 0,
                     latency_ms: 0,
                     total_tokens: 0,
-                    meta: {
-                      tool_trace: streamingTrace,
-                      pending_actions: streamingPending,
-                    },
+                    meta: { tool_trace: streamingTrace, pending_actions: streamingPending },
                     created_at: "",
                   }}
                   t={t}
                   actionsMap={actionsMap}
-                  busyActionId={busyActionId}
+                  actionsDisabled={sending || Boolean(busyActionId)}
+                  resumedActions={resumedActions}
                   onApprove={(id) => void handleApproveAction(id)}
                   onReject={(id) => void handleRejectAction(id)}
-                  onContinueWithResult={(act) =>
-                    setInput(
-                      `Action ${act.tool} (${act.status}) result:\n${(act.output || act.error).slice(0, 1200)}\n\nContinue with next step:`
-                    )
-                  }
+                  onStop={(id) => void handleStopAction(id)}
+                  liveOutput={liveOutput}
+                  stoppingIds={stoppingIds}
+                  onContinueWithResult={continueWithResult}
                 />
               )}
-            </>
+            </div>
           )}
-          <div ref={bottomRef} />
         </div>
 
-        {error && (
-          <div className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-            <span>{error}</span>
-            {bridgeModels.length > 0 && !selectedModel.startsWith("bridge/") && (
-              <button
-                onClick={() => {
-                  setSelectedModel(bridgeModels[0]);
-                  setError(null);
-                }}
-                className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-              >
-                {t.useBridgeModel} ({bridgeModels[0]})
-              </button>
-            )}
-          </div>
-        )}
-
-        <div className="border-t border-white/[0.07] bg-slate-950/[0.2] p-3 sm:p-4">
-          <div className="flex items-end gap-2">
-            <textarea
-              rows={2}
-              aria-label={t.chatPlaceholder}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
+        <div className={`relative shrink-0 px-4 pb-4 sm:px-6 ${isEmpty && !openingChat ? "mb-auto" : "pt-2"}`}>
+          {!atBottom && !isEmpty && !openingChat && (
+            <button
+              type="button"
+              onClick={() => {
+                setAtBottom(true);
+                scrollToBottom();
               }}
-              placeholder={
-                activeWorkspace
-                  ? `${t.chatPlaceholder} (@file in ${activeWorkspace.name})`
-                  : t.chatPlaceholder
-              }
-              className="min-h-12 flex-1 resize-none rounded-2xl border border-white/[0.09] bg-slate-950/75 px-4 py-3 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 disabled:opacity-60"
-            />
-            {sending ? (
-              <Button
-                variant="danger"
-                icon={<X className="h-4 w-4" />}
-                onClick={() => abortRef.current?.abort()}
-              >
-                {t.stopGeneration}
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                disabled={!input.trim()}
-                icon={<Send className="h-4 w-4" />}
-                onClick={() => void handleSend()}
-              >
-                {t.send}
-              </Button>
+              aria-label={t.jumpToLatest}
+              title={t.jumpToLatest}
+              className="absolute -top-10 left-1/2 z-10 grid h-9 w-9 -translate-x-1/2 place-items-center rounded-full border border-line-strong bg-surface-2 text-fg-muted shadow-lg shadow-black/40 hover:text-fg"
+            >
+              <ArrowDown className="h-4 w-4" />
+            </button>
+          )}
+          <div className="mx-auto max-w-3xl">
+            {error && (
+              <div role="alert" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/25 bg-danger/10 px-3 py-2 text-xs text-danger">
+                <span className="min-w-0 break-words">{error}</span>
+                <div className="flex items-center gap-1">
+                  {bridgeModels.length > 0 && !selectedModel.startsWith("bridge/") && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setSelectedModel(bridgeModels[0]);
+                        setError(null);
+                      }}
+                    >
+                      {t.useBridgeModel} ({bridgeModels[0]})
+                    </Button>
+                  )}
+                  <IconButton label={t.closeMenu} onClick={() => setError(null)} className="h-6 w-6 text-danger">
+                    <X className="h-3.5 w-3.5" />
+                  </IconButton>
+                </div>
+              </div>
             )}
+
+            <div className="chat-composer rounded-2xl border border-line-strong bg-surface shadow-lg shadow-black/25 transition-colors">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                aria-label={t.chatPlaceholder}
+                dir={input.trim() ? "auto" : undefined}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder={activeWorkspace ? `${t.chatPlaceholder}  @file` : t.chatPlaceholder}
+                className="block max-h-56 min-h-[60px] w-full resize-none bg-transparent px-4 pb-2 pt-4 text-[15px] leading-relaxed text-fg placeholder:text-fg-muted focus:outline-none"
+              />
+              <div className="flex items-center gap-1 border-t border-line px-2 py-2 sm:gap-1.5 sm:px-2.5">
+                <ToolChip
+                  active={Boolean(activeWorkspace)}
+                  icon={<FolderOpen className="h-3.5 w-3.5" />}
+                  label={activeWorkspace ? activeWorkspace.name : t.workspaceFolder}
+                  text={activeWorkspace?.name ?? t.chatProject}
+                  onClick={() => void handlePickFolder()}
+                />
+                <ToolChip
+                  active={useComputer}
+                  icon={<Monitor className="h-3.5 w-3.5" />}
+                  label={t.useComputerTool}
+                  text={t.chatComputer}
+                  onClick={() => {
+                    setUseComputer((v) => !v);
+                    if (!useComputer) setUseBrowser(false);
+                  }}
+                  pressed
+                />
+                <ToolChip
+                  active={useBrowser}
+                  icon={<Globe className="h-3.5 w-3.5" />}
+                  label={t.useBrowserTool}
+                  text={t.chatWeb}
+                  onClick={() => {
+                    setUseBrowser((v) => !v);
+                    if (!useBrowser) setUseComputer(false);
+                  }}
+                  pressed
+                />
+                {sending ? (
+                  <button
+                    type="button"
+                    aria-label={t.stopGeneration}
+                    title={t.stopGeneration}
+                    onClick={() => abortRef.current?.abort()}
+                    className="ms-auto grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-fg text-canvas transition-opacity hover:opacity-85"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={t.send}
+                    title={t.send}
+                    disabled={!input.trim() || openingChat || Boolean(busyActionId)}
+                    onClick={() => void handleSend()}
+                    className="ms-auto grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-accent text-accent-fg transition-colors hover:bg-accent-hover disabled:bg-surface-3 disabled:text-fg-subtle"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="mt-2 hidden text-center text-xs text-fg-muted sm:block">{t.composerHint}</p>
           </div>
         </div>
       </section>
 
-      {/* Folder Path Modal (Web Browser Fallback) */}
+      {/* Folder path dialog (browser fallback when there is no native picker) */}
       {showPathModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div role="dialog" aria-modal="true" aria-labelledby="workspace-path-dialog-title" className="glass-card w-full max-w-lg space-y-4 rounded-2xl p-5">
-            <div className="flex items-center justify-between">
-              <h3 id="workspace-path-dialog-title" className="text-sm font-bold text-white">{t.selectFolder}</h3>
-              <button
-                type="button"
-                aria-label={t.closeMenu}
-                onClick={() => setShowPathModal(false)}
-                className="grid h-9 w-9 place-items-center rounded-xl text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex gap-2">
-              <input
-                dir="ltr"
-                value={manualPath}
-                onChange={(e) => setManualPath(e.target.value)}
-                placeholder={t.workspacePathPlaceholder}
-                className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
-              />
-              <button
-                onClick={() => void handleAttachManual(manualPath)}
-                className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-              >
-                {t.open}
-              </button>
-            </div>
-            {recentWorkspaces.length > 0 && (
-              <div className="space-y-1.5 text-xs">
-                <div className="text-slate-400">{t.recentFolders}</div>
-                {recentWorkspaces.map((w) => (
-                  <button
-                    key={w.path}
-                    onClick={() => void handleAttachManual(w.path)}
-                    className="flex w-full items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-start hover:border-emerald-500/40"
-                  >
-                    <span className="truncate font-medium text-slate-200">{w.name}</span>
-                    <span dir="ltr" className="ms-2 truncate font-mono text-[10px] text-slate-500">
-                      {w.path}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+        <Modal onClose={() => setShowPathModal(false)} labelledBy="workspace-path-dialog-title" t={t}>
+          <h3 id="workspace-path-dialog-title" className="mb-4 text-sm font-semibold text-fg">
+            {t.selectFolder}
+          </h3>
+          <div className="flex gap-2">
+            <input
+              dir="ltr"
+              autoFocus
+              value={manualPath}
+              onChange={(e) => setManualPath(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void handleAttachManual(manualPath)}
+              placeholder={t.workspacePathPlaceholder}
+              className="h-9 flex-1 rounded-lg border border-line-strong bg-canvas px-3 font-mono text-xs text-fg placeholder:text-fg-subtle focus:outline-none"
+            />
+            <Button variant="primary" onClick={() => void handleAttachManual(manualPath)}>
+              {t.open}
+            </Button>
           </div>
-        </div>
+          {recentWorkspaces.length > 0 && (
+            <div className="mt-4 space-y-1">
+              <div className="mb-1.5 text-[11px] text-fg-subtle">{t.recentFolders}</div>
+              {recentWorkspaces.map((w) => (
+                <button
+                  key={w.path}
+                  type="button"
+                  onClick={() => void handleAttachManual(w.path)}
+                  className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-start hover:bg-surface-2"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+                  <span className="truncate text-[13px] text-fg">{w.name}</span>
+                  <span dir="ltr" className="ms-auto truncate font-mono text-[10px] text-fg-subtle">
+                    {w.path}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </Modal>
       )}
 
-      {/* File Preview Modal */}
       {previewFile && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div role="dialog" aria-modal="true" aria-label={previewFile.path} className="glass-card flex max-h-[80vh] w-full max-w-2xl flex-col rounded-2xl p-5">
-            <div className="mb-3 flex items-center justify-between">
-              <code dir="ltr" className="text-xs font-semibold text-cyan-300">
-                {previewFile.path} ({previewFile.total_lines} lines)
-              </code>
-              <button
-                type="button"
-                aria-label={t.closeMenu}
-                onClick={() => setPreviewFile(null)}
-                className="grid h-9 w-9 place-items-center rounded-xl text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <pre
-              dir="ltr"
-              className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-200"
-            >
-              {previewFile.content}
-            </pre>
+        <Modal onClose={() => setPreviewFile(null)} label={previewFile.path} wide t={t}>
+          <div className="mb-3 flex items-center gap-2">
+            <FileCode2 className="h-4 w-4 text-fg-subtle" />
+            <code dir="ltr" className="truncate text-xs font-medium text-fg">
+              {previewFile.path}
+            </code>
+            <span className="tabular text-[11px] text-fg-subtle">{previewFile.total_lines} lines</span>
           </div>
-        </div>
+          <pre dir="ltr" className="max-h-[65vh] overflow-auto rounded-lg border border-line bg-canvas p-3 font-mono text-xs leading-relaxed text-fg-muted">
+            {previewFile.content}
+          </pre>
+        </Modal>
       )}
     </div>
   );
 }
 
-function renderSafeContent(content: string) {
-  const regex = /!\[([^\]]*)\]\((\/api\/media\/files\/(?:browser|computer|images|videos)\/[A-Za-z0-9_.\-]+)\)/g;
-  const parts: Array<{ kind: "text"; text: string } | { kind: "image"; alt: string; url: string }> = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push({ kind: "text", text: content.slice(lastIndex, match.index) });
-    }
-    parts.push({ kind: "image", alt: match[1] || "Media", url: match[2] });
-    lastIndex = match.index + match[0].length;
-  }
-  if (lastIndex < content.length) {
-    parts.push({ kind: "text", text: content.slice(lastIndex) });
-  }
-  return parts.map((part, idx) =>
-    part.kind === "text" ? (
-      <div key={idx} className="whitespace-pre-wrap break-words">
-        {part.text}
-      </div>
-    ) : (
-      <img
-        key={idx}
-        src={`${getApiBase()}${part.url}`}
-        alt={part.alt}
-        className="my-2 max-h-72 rounded-xl border border-slate-700 object-contain"
-      />
-    )
+/* ====================================================================== */
+
+function ToolChip({
+  active,
+  icon,
+  label,
+  text,
+  onClick,
+  pressed = false,
+}: {
+  active: boolean;
+  icon: React.ReactNode;
+  label: string;
+  text: string;
+  onClick: () => void;
+  pressed?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-pressed={pressed ? active : undefined}
+      onClick={onClick}
+      title={label}
+      className={`inline-flex h-8 min-w-0 max-w-28 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors sm:max-w-40 ${
+        active
+          ? "border-accent/30 bg-accent-soft text-accent"
+          : "border-line bg-canvas text-fg-muted hover:bg-surface-2 hover:text-fg"
+      }`}
+    >
+      {icon}
+      <span className="truncate">{text}</span>
+    </button>
   );
 }
 
-function MessageBubble({
+function Modal({
+  children,
+  onClose,
+  labelledBy,
+  label,
+  wide = false,
+  t,
+}: {
+  children: React.ReactNode;
+  onClose: () => void;
+  labelledBy?: string;
+  label?: string;
+  wide?: boolean;
+  t: Record<string, string>;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <button type="button" aria-label={t.closeMenu} onClick={onClose} className="absolute inset-0 bg-black/60" />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={labelledBy}
+        aria-label={label}
+        className={`relative w-full ${wide ? "max-w-3xl" : "max-w-lg"} rounded-xl border border-line-strong bg-surface p-5 shadow-2xl shadow-black/60`}
+      >
+        <IconButton label={t.closeMenu} onClick={onClose} className="absolute end-3 top-3">
+          <X className="h-4 w-4" />
+        </IconButton>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Message({
   message,
   t,
   actionsMap,
-  busyActionId,
+  actionsDisabled,
+  resumedActions,
   onApprove,
   onReject,
+  onStop,
+  liveOutput,
+  stoppingIds,
   onContinueWithResult,
+  streaming = false,
 }: {
   message: ChatMessage;
   t: Record<string, string>;
   actionsMap: Record<string, WorkspaceAction>;
-  busyActionId: string | null;
+  actionsDisabled: boolean;
+  resumedActions: ReadonlySet<string | undefined>;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
+  onStop: (id: string) => void;
+  liveOutput: Record<string, string>;
+  stoppingIds: Record<string, boolean>;
   onContinueWithResult: (act: WorkspaceAction) => void;
+  streaming?: boolean;
 }) {
-  const isUser = message.role === "user";
   const [copied, setCopied] = useState(false);
   const toolTrace = message.meta?.tool_trace ?? [];
   const rawActions = message.meta?.pending_actions ?? [];
@@ -992,171 +1262,300 @@ function MessageBubble({
     }
   };
 
-  return (
-    <div className={`group flex items-start gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
-      {!isUser && (
-        <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
-          <Bot className="h-4 w-4" />
+  if (message.role === "user") {
+    return (
+      <div className="flex justify-end">
+        <div dir="auto" className="chat-user-bubble max-w-[90%] whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-[15px] leading-relaxed text-fg sm:max-w-[82%]">
+          {message.content}
         </div>
-      )}
-      <div
-        className={`max-w-[88%] rounded-2xl border px-4 py-3 text-[13px] leading-relaxed shadow-sm sm:max-w-[82%] sm:text-sm ${
-          isUser
-            ? "border-emerald-300/15 bg-gradient-to-br from-emerald-400/[0.14] to-cyan-400/[0.05] text-slate-100"
-            : "border-white/[0.07] bg-white/[0.035] text-slate-100"
-        }`}
-      >
-        {!isUser && (
-          <div className="mb-2.5 flex items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-200">
-              <Sparkles className="h-3.5 w-3.5" />
-              {t.assistantName}
+      </div>
+    );
+  }
+
+  const modelLabel = [message.provider, message.model_used].filter(Boolean).join(" / ");
+
+  return (
+    <article className="group min-w-0">
+      <div className="mb-2.5 flex items-center gap-2.5">
+        <div className="chat-welcome-icon grid h-8 w-8 shrink-0 place-items-center rounded-xl text-accent" aria-hidden="true">
+          <Cpu className="h-4 w-4" />
+        </div>
+        <span className="text-[14px] font-semibold text-fg">SmartCore</span>
+      </div>
+      <div className="min-w-0 sm:ps-[42px]">
+        {toolTrace.length > 0 && <ToolTrace t={t} steps={toolTrace} live={streaming} />}
+
+        {message.content ? (
+          <Markdown content={message.content} copyLabel={t.copy} copiedLabel={t.copied} />
+        ) : streaming && rawActions.length === 0 ? (
+          <div className="flex h-7 items-center gap-2 text-[13px] text-fg-subtle">
+            <span className="flex gap-1">
+              <span className="typing-dot" />
+              <span className="typing-dot" />
+              <span className="typing-dot" />
             </span>
-            <button
-              type="button"
-              aria-label={copied ? t.copied : t.copy}
-              title={copied ? t.copied : t.copy}
-              onClick={() => void copyMessage()}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[10px] text-slate-500 transition hover:bg-white/[0.06] hover:text-slate-200 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>{copied ? t.copied : t.copy}</span>
-            </button>
+            {toolTrace.length === 0 && t.thinkingLabel}
           </div>
-        )}
-        {!isUser && toolTrace.length > 0 && (
-          <div className="mb-2.5 space-y-1 rounded-xl border border-slate-700/70 bg-slate-950/70 p-2 text-[11px]">
-            {toolTrace.map((tr) => (
-              <div key={`${tr.step}-${tr.tool}`} className="flex items-center gap-1.5 text-cyan-300">
-                <Wrench className="h-3 w-3 shrink-0" />
-                <span>{tr.summary}</span>
-              </div>
-            ))}
-          </div>
-        )}
+        ) : null}
+        {streaming && message.content && <span className="stream-caret" aria-hidden />}
 
-        {renderSafeContent(message.content)}
-
-        {!isUser && rawActions.length > 0 && (
-          <div className="mt-3 space-y-2.5">
+        {rawActions.length > 0 && (
+          <div className="mt-3 space-y-3">
             {rawActions.map((orig) => {
               const act = actionsMap[orig.id] ?? orig;
-              const busy = busyActionId === act.id;
               return (
-                <div
+                <ActionCard
                   key={act.id}
-                  className="rounded-xl border border-amber-500/30 bg-slate-950/90 p-3 text-xs"
-                >
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
-                      {act.tool === "run_command" || act.tool === "run_terminal" ? (
-                        <Terminal className="h-3.5 w-3.5" />
-                      ) : (
-                        <ShieldAlert className="h-3.5 w-3.5" />
-                      )}
-                      {act.status === "pending" ? t.pendingApprovalTitle : `${act.tool} (${act.status})`}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {act.risk_level === "high" && (
-                        <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
-                          {t.highRiskBadge}
-                        </span>
-                      )}
-                      <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                        {act.tool}
-                      </span>
-                    </div>
-                  </div>
-
-                  <pre
-                    dir="ltr"
-                    className="max-h-48 overflow-auto rounded-lg border border-slate-800 bg-slate-900/90 p-2.5 font-mono text-[11px] text-slate-200"
-                  >
-                    {act.preview}
-                  </pre>
-
-                  {act.status === "pending" ? (
-                    <div className="mt-2.5 flex flex-wrap gap-2">
-                      <button
-                        onClick={() => onApprove(act.id)}
-                        disabled={busy}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        {t.approveActionBtn}
-                      </button>
-                      <button
-                        onClick={() => onReject(act.id)}
-                        disabled={busy}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-50"
-                      >
-                        <XCircle className="h-3.5 w-3.5 text-rose-400" />
-                        {t.rejectActionBtn}
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="mt-2 space-y-1">
-                      <div
-                        className={`inline-flex items-center gap-1 font-medium ${
-                          act.status === "executed"
-                            ? "text-emerald-300"
-                            : act.status === "rejected"
-                            ? "text-slate-400"
-                            : "text-rose-300"
-                        }`}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Status: {act.status}
-                      </div>
-                      {(act.output || act.error) && (
-                        <>
-                          <pre
-                            dir="ltr"
-                            className="max-h-36 overflow-auto rounded-lg border border-slate-800 bg-slate-900 p-2 font-mono text-[11px] text-slate-300"
-                          >
-                            {act.output || act.error}
-                          </pre>
-                          <button
-                            onClick={() => onContinueWithResult(act)}
-                            className="mt-1 inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20"
-                          >
-                            {t.continueWithResultBtn}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
+                  act={act}
+                  t={t}
+                  busy={actionsDisabled}
+                  resumed={resumedActions.has(act.id)}
+                  onApprove={onApprove}
+                  onReject={onReject}
+                  onStop={onStop}
+                  liveText={liveOutput[act.id]}
+                  stopping={Boolean(stoppingIds[act.id])}
+                  onContinueWithResult={onContinueWithResult}
+                />
               );
             })}
           </div>
         )}
 
-        {!isUser && (message.provider || message.model_used) && (
-          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-700/60 pt-2 text-[11px] text-slate-400">
-            <span className="rounded bg-slate-900 px-1.5 py-0.5 text-cyan-300">
-              {message.provider}/{message.model_used}
-            </span>
-            {message.key_label && (
-              <span className="rounded bg-slate-900 px-1.5 py-0.5 text-slate-300">
-                {message.key_label}
+        {!streaming && (
+          <div className="mt-3 flex min-h-8 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-line pt-2 text-xs text-fg-muted">
+            <button
+              type="button"
+              aria-label={copied ? t.copied : t.copy}
+              title={copied ? t.copied : t.copy}
+              onClick={() => void copyMessage()}
+              className="grid h-8 w-8 place-items-center rounded-lg border border-line bg-surface transition hover:bg-surface-2 hover:text-fg"
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
+            </button>
+            {modelLabel && (
+              <span dir="ltr" className="font-mono">
+                {modelLabel}
               </span>
             )}
             {message.is_fallback === 1 && (
-              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+              <Badge tone="warning" className="!py-0">
                 {t.fallbackBadge}
+              </Badge>
+            )}
+            {message.key_label && (
+              <span dir="ltr" className="font-mono">
+                {message.key_label}
               </span>
             )}
-            {message.latency_ms > 0 && <span>{message.latency_ms} ms</span>}
-            {message.total_tokens > 0 && <span>{message.total_tokens} tok</span>}
+            {message.latency_ms > 0 && (
+              <span className="tabular">{(message.latency_ms / 1000).toFixed(1)}s</span>
+            )}
+            {message.total_tokens > 0 && (
+              <span className="tabular">{message.total_tokens.toLocaleString("en-US")} tok</span>
+            )}
           </div>
         )}
       </div>
-      {isUser && (
-        <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-slate-300">
-          <User className="h-4 w-4" />
-        </div>
+    </article>
+  );
+}
+
+function ToolTrace({
+  t,
+  steps,
+  live,
+}: {
+  t: Record<string, string>;
+  steps: Array<{ step: number; tool: string; summary: string }>;
+  live: boolean;
+}) {
+  // Open while the agent is working; collapsed afterwards to keep focus on the answer.
+  const [open, setOpen] = useState(live);
+  useEffect(() => {
+    if (live) setOpen(true);
+  }, [live]);
+  const last = steps[steps.length - 1];
+  return (
+    <div className="mb-3 rounded-lg border border-line bg-surface">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-start text-xs text-fg-muted hover:text-fg"
+      >
+        <Wrench className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+        <span className="tabular shrink-0">
+          {steps.length} {t.stepsLabel}
+        </span>
+        {!open && last && <span className="min-w-0 truncate text-fg-subtle">· {last.summary}</span>}
+        <ChevronDown className={`ms-auto h-3.5 w-3.5 shrink-0 text-fg-subtle transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && (
+        <ol className="space-y-1.5 border-t border-line px-3 py-2.5">
+          {steps.map((s, i) => (
+            <li key={`${s.step}-${i}`} className="flex items-start gap-2 text-xs">
+              <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${live && i === steps.length - 1 ? "animate-pulse bg-accent" : "bg-fg-subtle"}`} />
+              <span className="shrink-0 font-mono text-[11px] text-fg-subtle" dir="ltr">
+                {s.tool}
+              </span>
+              <span className="min-w-0 text-fg-muted">{s.summary}</span>
+            </li>
+          ))}
+        </ol>
       )}
     </div>
+  );
+}
+
+function ActionCard({
+  act,
+  t,
+  busy,
+  resumed,
+  onApprove,
+  onReject,
+  onStop,
+  liveText,
+  stopping,
+  onContinueWithResult,
+}: {
+  act: WorkspaceAction;
+  t: Record<string, string>;
+  busy: boolean;
+  resumed: boolean;
+  onApprove: (id: string) => void;
+  onReject: (id: string) => void;
+  onStop: (id: string) => void;
+  liveText?: string;
+  stopping: boolean;
+  onContinueWithResult: (act: WorkspaceAction) => void;
+}) {
+  const pending = act.status === "pending";
+  const isShell = act.tool === "run_command" || act.tool === "run_terminal";
+  const runningShell = isShell && act.status === "running";
+  const finished = act.status === "executed" || act.status === "failed" || act.status === "cancelled";
+  const statusBadge =
+    act.status === "executed" ? (
+      <Badge tone="success" dot>
+        {t.actionExecuted}
+      </Badge>
+    ) : act.status === "rejected" ? (
+      <Badge tone="neutral">{t.actionRejected}</Badge>
+    ) : act.status === "running" ? (
+      <Badge tone="info" dot>
+        {t.actionRunning}
+      </Badge>
+    ) : act.status === "failed" ? (
+      <Badge tone="danger" dot>
+        {t.actionFailed}
+      </Badge>
+    ) : act.status === "cancelled" ? (
+      <Badge tone="warning">{t.actionCancelled}</Badge>
+    ) : null;
+
+  return (
+    <div className={`overflow-hidden rounded-lg border ${pending ? "border-warning/30" : "border-line"} bg-surface`}>
+      <div className={`flex flex-wrap items-center gap-2 px-3 py-2 text-xs ${pending ? "bg-warning/[0.06]" : ""}`}>
+        {isShell ? (
+          <Terminal className={`h-3.5 w-3.5 ${pending ? "text-warning" : "text-fg-subtle"}`} />
+        ) : (
+          <ShieldAlert className={`h-3.5 w-3.5 ${pending ? "text-warning" : "text-fg-subtle"}`} />
+        )}
+        <span className={`font-medium ${pending ? "text-warning" : "text-fg"}`}>
+          {pending ? t.pendingApprovalTitle : act.tool}
+        </span>
+        <span className="ms-auto flex items-center gap-1.5">
+          {act.risk_level === "high" && <Badge tone="danger">{t.highRiskBadge}</Badge>}
+          {pending ? (
+            <code dir="ltr" className="font-mono text-[11px] text-fg-subtle">
+              {act.tool}
+            </code>
+          ) : (
+            statusBadge
+          )}
+        </span>
+      </div>
+      <pre dir="ltr" className="max-h-56 overflow-auto border-t border-line bg-canvas px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-fg-muted">
+        {act.preview}
+      </pre>
+
+      {pending ? (
+        <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2.5">
+          <Button size="sm" variant="primary" onClick={() => onApprove(act.id)} disabled={busy} icon={<Check className="h-3.5 w-3.5" />}>
+            {t.approveActionBtn}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => onReject(act.id)} disabled={busy}>
+            {t.rejectActionBtn}
+          </Button>
+        </div>
+      ) : runningShell ? (
+        <div className="border-t border-line">
+          <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-fg-subtle">
+            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" aria-hidden="true" />
+            <span>{t.commandLiveOutput}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="ms-auto"
+              onClick={() => onStop(act.id)}
+              disabled={stopping}
+              icon={<Square className="h-3 w-3" />}
+            >
+              {stopping ? t.stoppingCommand : t.stopCommandBtn}
+            </Button>
+          </div>
+          {liveText !== undefined && <LiveCommandOutput text={liveText} placeholder={t.commandWaitingOutput} />}
+        </div>
+      ) : (
+        (act.output || act.error || finished) && (
+          <div className="border-t border-line">
+            {(act.output || act.error) && (
+              <pre
+                dir="ltr"
+                className={`max-h-40 overflow-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed ${act.error && !act.output ? "text-danger" : "text-fg-muted"}`}
+              >
+                {act.output || act.error}
+              </pre>
+            )}
+            {!resumed && finished && (
+              <div className="px-3 py-2">
+                <Button size="sm" variant="subtle" disabled={busy} onClick={() => onContinueWithResult(act)}>
+                  {t.continueWithResultBtn}
+                </Button>
+              </div>
+            )}
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
+const LIVE_OUTPUT_LIMIT = 60_000;
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+function LiveCommandOutput({ text, placeholder }: { text: string; placeholder: string }) {
+  const ref = useRef<HTMLPreElement | null>(null);
+  // Follow new output while the user is at the bottom; leave them alone if they scrolled up.
+  useEffect(() => {
+    const el = ref.current;
+    if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 64) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <pre
+      ref={ref}
+      dir="ltr"
+      aria-live="polite"
+      className="max-h-72 overflow-auto whitespace-pre-wrap break-words border-t border-line bg-canvas px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-fg-muted"
+    >
+      {text || <span className="text-fg-subtle">{placeholder}</span>}
+    </pre>
   );
 }

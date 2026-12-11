@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
+from command_runner import stream_action_output
 from studio_models import WorkspaceOpenBody
 from workspace_agent import (
     WorkspaceManager,
@@ -15,6 +17,7 @@ from workspace_agent import (
 
 def create_workspace_router(workspace_manager: WorkspaceManager) -> Any:
     from fastapi import APIRouter, HTTPException
+    from fastapi.responses import StreamingResponse
 
     router = APIRouter()
 
@@ -57,6 +60,26 @@ def create_workspace_router(workspace_manager: WorkspaceManager) -> Any:
             return await workspace_manager.approve_action(action_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/workspace/actions/{action_id}/output")
+    async def api_workspace_action_output(action_id: str) -> Any:
+        if workspace_manager.get_action(action_id) is None:
+            raise HTTPException(status_code=404, detail="Workspace action not found.")
+
+        async def sse_events() -> Any:
+            async for event in stream_action_output(action_id, workspace_manager.get_action):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            sse_events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        )
+
+    @router.post("/api/workspace/actions/{action_id}/cancel")
+    def api_workspace_cancel(action_id: str) -> dict[str, Any]:
+        try:
+            return workspace_manager.cancel_action(action_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/api/workspace/actions/{action_id}/reject")
     def api_workspace_reject(action_id: str) -> dict[str, Any]:

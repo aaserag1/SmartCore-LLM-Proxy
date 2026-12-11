@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from base64 import b64decode
 from datetime import datetime, timezone
 import ipaddress
 import json
@@ -19,6 +20,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from agent_protocol import BROWSER_TOOLS, TOOL_JSON_FORMAT_RULE, describe_tools, parse_tool_json  # noqa: E402
 from chat_engine import stream_chat_completion  # noqa: E402
 
 
@@ -482,6 +484,7 @@ class BrowserSessionManager:
         adapter: Mapping[str, Any],
         timeout_s: float = 120.0,
         gate_detector: Any = None,
+        attachment: Mapping[str, str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Send a prompt to the open persistent web-chat page and stream text increments."""
         async with self._persistent_lock:
@@ -510,6 +513,9 @@ class BrowserSessionManager:
             baseline_responses = list(initial.get("responses") or [])
             baseline_count = len(baseline_responses)
             baseline_last = baseline_responses[-1] if baseline_responses else ""
+            if initial.get("generating"):
+                yield {"type": "error", "code": "busy", "message": "This browser tab is already generating a reply."}
+                return
 
             input_selectors = [
                 str(s) for s in (adapter.get("input_selectors") or []) if str(s).strip()
@@ -533,6 +539,10 @@ class BrowserSessionManager:
                 return
 
             try:
+                if await input_locator.evaluate("el => (el.isContentEditable ? el.innerText : el.value || '').trim()"):
+                    raise ValueError("The browser tab has an unsent draft.")
+                if attachment:
+                    await self._attach_persistent_image(page, input_locator, adapter, attachment)
                 await input_locator.click(timeout=5000)
                 try:
                     await input_locator.fill(prompt, timeout=5000)
@@ -557,21 +567,20 @@ class BrowserSessionManager:
                 }
                 return
 
-            sent = False
+            send_button = None
             for sel in adapter.get("send_selectors") or []:
                 try:
                     btn = page.locator(str(sel)).first
                     if await btn.is_visible(timeout=500) and await btn.is_enabled(timeout=500):
-                        await btn.click(timeout=3000)
-                        sent = True
+                        send_button = btn
                         break
                 except Exception:
                     continue
-            if not sent and adapter.get("submit_on_enter", True):
+            if send_button is not None:
+                await send_button.click(timeout=3000)
+            elif not attachment and adapter.get("submit_on_enter", True):
                 await input_locator.press("Enter")
-                sent = True
-
-            if not sent:
+            else:
                 yield {
                     "type": "error",
                     "code": "adapter_error",
@@ -580,9 +589,10 @@ class BrowserSessionManager:
                 return
 
             emitted = ""
-            stable_ticks = 0
-            start_t = asyncio.get_running_loop().time()
-            while (asyncio.get_running_loop().time() - start_t) < timeout_s:
+            clock = asyncio.get_running_loop().time
+            start_t = quiet_since = clock()
+            saw_generating = False
+            while clock() - start_t < timeout_s:
                 await asyncio.sleep(0.25)
                 snap = await self._inspect_persistent_chat(page, adapter)
                 if gate_detector is not None:
@@ -601,32 +611,70 @@ class BrowserSessionManager:
                 latest = ""
                 if len(responses) > baseline_count:
                     latest = responses[-1]
-                elif baseline_count == 0 and responses and responses[-1] != baseline_last:
+                elif adapter.get("single_container") and responses and responses[-1] != baseline_last:
                     latest = responses[-1]
+                    if baseline_last and latest.startswith(baseline_last + "\n"):
+                        latest = latest[len(baseline_last):].strip()
 
+                if snap.get("generating"):
+                    saw_generating = True
+                    quiet_since = clock()
                 if latest and latest != emitted:
+                    quiet_since = clock()
                     if latest.startswith(emitted):
-                        delta = latest[len(emitted) :]
+                        yield {"type": "delta", "content": latest[len(emitted):]}
                     else:
-                        delta = latest
+                        yield {"type": "replace", "content": latest}
                     emitted = latest
-                    stable_ticks = 0
-                    if delta:
-                        yield {"type": "delta", "content": delta}
-                elif emitted and not snap.get("generating"):
-                    stable_ticks += 1
-                    if stable_ticks >= 6:
-                        yield {"type": "done", "content": emitted}
-                        return
+                elif latest and not snap.get("generating") and clock() - quiet_since >= (1.2 if saw_generating else 3):
+                    yield {"type": "done", "content": emitted}
+                    return
 
-            if emitted:
-                yield {"type": "done", "content": emitted}
-            else:
-                yield {
-                    "type": "error",
-                    "code": "timeout",
-                    "message": "Timed out waiting for assistant response in persistent browser tab.",
-                }
+            yield {
+                "type": "error",
+                "code": "timeout",
+                "message": "The persistent browser did not finish its reply before timeout.",
+            }
+
+    @staticmethod
+    async def _attach_persistent_image(page: Any, composer: Any, adapter: Mapping[str, Any], attachment: Mapping[str, str]) -> None:
+        selectors = adapter.get("attachment_input_selectors") or ()
+
+        async def locate_input() -> Any:
+            for selector in selectors:
+                field = page.locator(selector).and_(page.locator("input[type='file']:not([disabled])"))
+                if await field.count() == 1:
+                    return field
+            field = page.locator("input[type='file'][accept*='image/' i]:not([disabled]), input[type='file'][accept*='.png' i]:not([disabled])")
+            if await field.count() == 1:
+                return field
+            local = composer.locator("xpath=ancestor::form[1]").locator("input[type='file']:not([disabled]):not([accept])")
+            return local if await local.count() == 1 else None
+
+        field = await locate_input()
+        if field is None:
+            for selector in adapter.get("attachment_button_selectors") or ():
+                button = page.locator(selector).first
+                if await button.is_visible():
+                    await button.click(timeout=2000)
+                    for _ in range(20):
+                        field = await locate_input()
+                        if field is not None:
+                            break
+                        await asyncio.sleep(0.1)
+                    break
+        if field is None:
+            raise ValueError("This tab has no usable image upload input. Configure the attachment selectors or use a vision API model.")
+        await field.set_input_files({
+            "name": "smartcore-screen.png",
+            "mimeType": "image/png",
+            "buffer": b64decode(attachment["base64"], validate=True),
+        }, timeout=5000)
+        ready = adapter.get("attachment_ready_selectors") or ()
+        if ready:
+            await page.locator(", ".join(ready)).first.wait_for(state="visible", timeout=10000)
+        else:
+            await asyncio.sleep(0.5)
 
     async def close(self, *, include_persistent: bool = False) -> dict[str, Any]:
         for resource_name in ("_page", "_context", "_browser"):
@@ -650,21 +698,8 @@ class BrowserSessionManager:
 
 
 def _parse_agent_json(raw_text: str) -> dict[str, Any]:
-    cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
-    else:
-        brace_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if brace_match:
-            cleaned = brace_match.group(0)
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    return {"action": "done", "answer": raw_text.strip()}
+    parsed = parse_tool_json(raw_text, allowed=BROWSER_TOOLS)
+    return {**parsed, "action": parsed["tool"]}
 
 
 async def run_ai_browser_task(
@@ -698,12 +733,9 @@ async def run_ai_browser_task(
 
     system_prompt = (
         "You are SmartCore Browser Agent. Given a user task and the current browser page state, "
-        "return ONLY a single JSON object with one action:\n"
-        '1. {"action":"navigate","url":"https://...","reason":"..."}\n'
-        '2. {"action":"click","selector":"css_selector","reason":"..."}\n'
-        '3. {"action":"fill","selector":"css_selector","value":"text","submit":true,"reason":"..."}\n'
-        '4. {"action":"done","answer":"concise final answer based ONLY on observed page text"}\n'
-        "Never invent unvisited page contents. Prefer 'done' once you have enough information."
+        f"{TOOL_JSON_FORMAT_RULE} The object must match one of these tools:\n"
+        + describe_tools(*BROWSER_TOOLS)
+        + "\nNever invent unvisited page contents. Prefer 'done' once you have enough information."
     )
 
     final_answer = ""

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -21,11 +23,46 @@ from computer_agent import (  # noqa: E402
     list_os_directory,
     list_processes,
     run_terminal_command,
+    run_computer_chat_turn,
 )
 import studio_api  # noqa: E402
 
 
 class ComputerUseUnitTests(unittest.TestCase):
+    def test_screen_capture_is_a_vision_part_in_the_next_model_step(self) -> None:
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "computer"
+            media.mkdir()
+            (media / "screen_mock.png").write_bytes(png)
+            manager = ComputerUseManager(root / "actions.json", root)
+            frames = []
+
+            async def model(messages):
+                frames.append(list(messages))
+                command = {"tool": "capture_screen"} if len(frames) == 1 else {"tool": "done", "answer": "Screen inspected."}
+                yield {"type": "done", "content": json.dumps(command)}
+
+            async def run():
+                return [event async for event in run_computer_chat_turn(
+                    computer_manager=manager, conversation_id="test", history=[{"role": "user", "content": "Inspect the desktop"}],
+                    media_root=root, allow_mutations=False, llm_runner=model,
+                )]
+
+            with patch("computer_agent.capture_screen", return_value={
+                "file_name": "screen_mock.png", "file_url": "/api/media/files/computer/screen_mock.png",
+                "width": 1, "height": 1, "origin_x": -100, "origin_y": 0,
+            }), patch("computer_agent.get_system_info", return_value={"hostname": "test"}):
+                events = asyncio.run(run())
+            observation = frames[1][-1]["content"]
+            self.assertIn('"origin_x": -100', observation[0]["text"])
+            self.assertEqual(observation[1], {
+                "type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()},
+            })
+            self.assertIn("Screen inspected.", events[-1]["content"])
+            self.assertNotIn("base64", events[-1]["content"])
+
     def test_system_info_and_process_list_return_expected_fields(self) -> None:
         info = get_system_info()
         self.assertIn("os", info)
@@ -151,6 +188,7 @@ class StudioApiComputerUseTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         call_count = {"n": 0}
+        requests = []
         py_cmd = (
             f'& "{sys.executable}" -c "print(40+2)"'
             if sys.platform == "win32"
@@ -163,7 +201,7 @@ class StudioApiComputerUseTests(unittest.TestCase):
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
+                requests.append(json.loads(self.rfile.read(length)))
                 call_count["n"] += 1
                 if call_count["n"] == 1:
                     content = json.dumps({"tool": "get_system_info"})
@@ -278,6 +316,22 @@ general_settings:
                         self.assertEqual(app_res.status_code, 200, app_res.text)
                         self.assertEqual(app_res.json()["status"], "executed")
                         self.assertIn("42", app_res.json()["output"])
+
+                        action_id = pending[0]["id"]
+                        other = client.post("/api/chats", json={"title": "Other chat"}).json()
+                        self.assertEqual(client.post(f"/api/chats/{other['id']}/messages", json={
+                            "content": "", "resume_action_id": action_id, "stream": False,
+                        }).status_code, 404)
+                        resume = {"content": "", "resume_action_id": action_id, "stream": False}
+                        resumed = client.post(f"/api/chats/{chat['id']}/messages", json=resume)
+                        self.assertEqual(resumed.status_code, 200, resumed.text)
+                        self.assertEqual(resumed.json()["assistant_message"]["content"], "Done.")
+                        model_input = requests[-1]["messages"][-1]["content"]
+                        self.assertIn("Check PC info and run python 40+2", model_input)
+                        self.assertIn('"status": "executed"', model_input)
+                        self.assertIn("42", model_input)
+                        self.assertEqual(client.post(f"/api/chats/{chat['id']}/messages", json=resume).status_code, 409)
+                        self.assertEqual(call_count["n"], 3)
 
                         # Direct console execution endpoint works as well
                         term_res = client.post(

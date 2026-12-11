@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } = require("electron");
 const { spawn, execFileSync } = require("child_process");
+const { createHash } = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const net = require("net");
@@ -209,6 +210,7 @@ async function startBackend() {
   });
 
   await waitForHealth(activeApiBase);
+  return paths.distDir;
 }
 
 function createTray() {
@@ -247,7 +249,7 @@ function createTray() {
   });
 }
 
-function createWindow() {
+function createWindow(distDir) {
   const iconPath = path.join(__dirname, "assets", "icon.png");
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -272,8 +274,15 @@ function createWindow() {
     return { action: "deny" };
   });
 
-  const targetUrl = process.env.SMARTCORE_DEV_URL || activeApiBase;
-  mainWindow.loadURL(targetUrl);
+  const devUrl = process.env.SMARTCORE_DEV_URL;
+  const targetUrl = new URL(devUrl || activeApiBase);
+  const indexPath = path.join(distDir, "index.html");
+  if (!devUrl && fs.existsSync(indexPath)) {
+    // Each built entry page points to its own set of hashed assets.
+    const revision = createHash("sha256").update(fs.readFileSync(indexPath)).digest("hex").slice(0, 16);
+    targetUrl.searchParams.set("ui", revision);
+  }
+  mainWindow.loadURL(targetUrl.href);
 
   mainWindow.on("close", (event) => {
     if (!isQuitting && tray) {
@@ -317,9 +326,9 @@ app.whenReady().then(async () => {
   });
 
   try {
-    await startBackend();
+    const distDir = await startBackend();
     createTray();
-    createWindow();
+    createWindow(distDir);
   } catch (err) {
     console.error("Failed to start SmartCore Studio:", err);
     stopBackend();

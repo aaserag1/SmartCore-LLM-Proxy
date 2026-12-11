@@ -58,12 +58,58 @@
     return null;
   }
 
+  const MUSE_HOST_ID = "__smartcore-muse-host";
+
+  function collectShadowRoots(root, out) {
+    for (const host of root.querySelectorAll("*")) {
+      if (host.id === MUSE_HOST_ID) continue;
+      if (host.shadowRoot) {
+        out.push(host.shadowRoot);
+        collectShadowRoots(host.shadowRoot, out);
+      }
+    }
+    return out;
+  }
+
+  // Walking every element of a long chat page is the expensive part of a
+  // poll tick, so the document-level shadow-root list is cached briefly.
+  let shadowRootCache = { at: 0, roots: [] };
+  function documentShadowRoots() {
+    const now = Date.now();
+    if (now - shadowRootCache.at > 1000) {
+      shadowRootCache = { at: now, roots: collectShadowRoots(document, []) };
+    }
+    return shadowRootCache.roots;
+  }
+
+  function deepQuerySelectorAll(selector, root = document, results = [], seen = new Set()) {
+    if (!root || typeof root.querySelectorAll !== "function") return results;
+    const collect = (scope) => {
+      for (const el of scope.querySelectorAll(selector)) {
+        if (el.id === MUSE_HOST_ID || el.closest?.(`#${MUSE_HOST_ID}`)) continue;
+        if (!seen.has(el)) {
+          seen.add(el);
+          results.push(el);
+        }
+      }
+    };
+    try {
+      collect(root);
+      // Fast path: light-DOM hits on the document are enough; skip the shadow scan.
+      if (root === document && results.length > 0) return results;
+      const roots = root === document ? documentShadowRoots() : collectShadowRoots(root, []);
+      for (const shadow of roots) {
+        if (shadow.host?.isConnected === false) continue;
+        collect(shadow);
+      }
+    } catch {}
+    return results;
+  }
+
   function queryFirstVisible(selectors) {
     for (const sel of selectors || []) {
       try {
-        const list = document.querySelectorAll(sel);
-        for (const el of list) {
-          if (el.id === "__smartcore-muse-host" || el.closest("#__smartcore-muse-host")) continue;
+        for (const el of deepQuerySelectorAll(sel)) {
           if (isVisible(el)) return el;
         }
       } catch {}
@@ -73,28 +119,76 @@
 
   function cleanResponseText(raw) {
     return (raw || "")
-      .replace(/^(?:json|javascript|python|bash|plaintext)\s*\n(?=\{)/gim, "")
+      // Only drop a bare language label line that directly precedes a JSON object.
+      .replace(/^(?:json|javascript|python|bash|plaintext)[ \t]*\n(?=[ \t]*\{)/gim, "")
       .replace(/\nCopy code\s*\n/gi, "\n")
       .trim();
   }
 
+  // Labels/icons chat UIs render around a code block (header, copy button, footer).
+  const CODE_CHROME_RE =
+    /\b(?:json|javascript|typescript|python|bash|shell|plaintext|text|code(?: snippet)?|copy(?: code)?|content_copy|copied!?|use code with caution\.?|download|expand_less|expand_more)\b/gi;
+
+  function codeLanguage(pre, code) {
+    for (const el of [code, pre]) {
+      const match = /(?:^|\s)(?:language|lang)-([\w+#.-]+)/i.exec(el?.className || "");
+      if (match) return match[1].toLowerCase();
+      const attr = el?.getAttribute?.("data-language") || el?.getAttribute?.("data-lang");
+      if (attr) return attr.toLowerCase();
+    }
+    return "";
+  }
+
+  // When a reply is essentially one fenced block (e.g. a tool-call JSON), read
+  // the raw <code> textContent so escapes and indentation survive exactly.
+  function extractCodeOnlyReply(scope, renderedText) {
+    const blocks = scope.querySelectorAll?.("pre") || [];
+    if (blocks.length !== 1) return null;
+    const pre = blocks[0];
+    const code = pre.querySelector("code") || pre;
+    const raw = (code.textContent || "").replace(/^\n+|\s+$/g, "");
+    if (!raw.trim()) return null;
+    const visibleCode = (pre.innerText || code.textContent || "").trim();
+    const residual = renderedText.replace(visibleCode, "").replace(CODE_CHROME_RE, "").replace(/\s+/g, "");
+    if (residual.length > 24) return null; // real prose around the block: keep the rendered text
+    if (/^[[{]/.test(raw.trimStart())) return raw.trim();
+    return "```" + codeLanguage(pre, code) + "\n" + raw + "\n```";
+  }
+
+  function extractResponseText(el) {
+    const rendered = (el.innerText || el.textContent || "").trim();
+    if (rendered) return extractCodeOnlyReply(el, rendered) ?? cleanResponseText(rendered);
+    if (!el.shadowRoot) return "";
+    const shadowText = (el.shadowRoot.textContent || "").trim();
+    if (!shadowText) return "";
+    return extractCodeOnlyReply(el.shadowRoot, shadowText) ?? cleanResponseText(shadowText);
+  }
+
+  function readResponseEntries(selector) {
+    try {
+      return deepQuerySelectorAll(selector).map((el) => ({ el, text: extractResponseText(el) }));
+    } catch {
+      return [];
+    }
+  }
+
   function readResponses(selectors) {
     for (const sel of selectors || []) {
-      try {
-        const nodes = Array.from(document.querySelectorAll(sel)).filter(
-          (el) => el.id !== "__smartcore-muse-host" && !el.closest("#__smartcore-muse-host")
-        );
-        const texts = nodes
-          .map((el) => {
-            const direct = (el.innerText || el.textContent || "").trim();
-            if (direct) return cleanResponseText(direct);
-            return el.shadowRoot ? cleanResponseText(el.shadowRoot.textContent || "") : "";
-          })
-          .filter(Boolean);
-        if (texts.length > 0) return texts;
-      } catch {}
+      const texts = readResponseEntries(sel).map((entry) => entry.text).filter(Boolean);
+      if (texts.length > 0) return texts;
     }
     return [];
+  }
+
+  function looksLikeCompleteJson(text) {
+    const body = (text || "").trim().replace(/^```[\w-]*\s*\n?/, "").replace(/\n?```$/, "").trim();
+    if (!/^[[{]/.test(body)) return false;
+    try {
+      JSON.parse(body);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function setNativeInputValue(el, value) {
@@ -135,122 +229,258 @@
     el.dispatchEvent(new KeyboardEvent("keyup", opts));
   }
 
-  async function runBridgePrompt({ request_id, adapter, prompt }) {
-    const send = (payload) => chrome.runtime.sendMessage({ request_id, ...payload });
+  function readPromptInput(el) {
+    return el.isContentEditable ? (el.innerText || el.textContent || "").trim() : (el.value || "").trim();
+  }
 
-    const initialGate = detectHumanGate();
-    if (initialGate) {
-      send({ type: "prompt_needs_human", message: initialGate });
-      return;
+  function matchesDraft(el, prompt) {
+    return readPromptInput(el).replace(/\s+/g, " ") === prompt.trim().replace(/\s+/g, " ");
+  }
+
+  function getImageFileInput(adapter, inputEl) {
+    for (const selector of adapter?.attachment_input_selectors || []) {
+      const input = document.querySelector(selector);
+      if (input?.matches("input[type='file']:not([disabled])")) return input;
     }
+    const form = inputEl.closest("form");
+    const candidates = Array.from(document.querySelectorAll("input[type='file']:not([disabled])"));
+    const imageInputs = candidates.filter((input) => /(?:image\/|\.png)/i.test(input.accept));
+    if (imageInputs.length === 1) return imageInputs[0];
+    const localInputs = form && candidates.filter((input) => form.contains(input) && !input.accept);
+    return localInputs?.length === 1 ? localInputs[0] : null;
+  }
 
-    const inputEl = queryFirstVisible(adapter?.input_selectors || ["textarea", "[contenteditable='true']"]);
-    if (!inputEl) {
-      send({
-        type: "prompt_error",
-        message: "Could not locate a visible chat prompt input on this tab.",
-      });
-      return;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Chrome throttles timers in background tabs (down to one wake-up per minute
+  // after ~5 minutes hidden). The service worker sends "bridge_tick" messages
+  // while a prompt is pending; they resolve these waiters early.
+  const tickWaiters = new Set();
+  function wakeTickWaiters() {
+    for (const done of [...tickWaiters]) done();
+  }
+  function waitTick(ms) {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        tickWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      tickWaiters.add(done);
+    });
+  }
+  let activePrompt;
+
+  async function attachImage(attachment, adapter, inputEl, signal) {
+    if (attachment.mime_type !== "image/png" || typeof attachment.base64 !== "string" ||
+        !attachment.base64 || attachment.base64.length > 11184812) {
+      throw new Error("Invalid bridge image attachment.");
     }
-
-    const baseline = readResponses(adapter?.response_selectors || []);
-    const baselineCount = baseline.length;
-    const baselineLast = baseline[baseline.length - 1] || "";
-
-    setNativeInputValue(inputEl, prompt);
-    await new Promise((r) => setTimeout(r, 350));
-
-    const sendBtn = queryFirstVisible(adapter?.send_selectors || []);
-    if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
-      sendBtn.click();
-      await new Promise((r) => setTimeout(r, 200));
-      const stillHasText = inputEl.isContentEditable
-        ? (inputEl.innerText || "").trim().length > 0
-        : (inputEl.value || "").trim().length > 0;
-      if (stillHasText && adapter?.submit_on_enter !== false) {
-        triggerEnter(inputEl);
-      }
-    } else if (adapter?.submit_on_enter !== false) {
-      triggerEnter(inputEl);
-    } else {
-      send({ type: "prompt_error", message: "Could not click Send button on this tab." });
-      return;
-    }
-
-    let emitted = "";
-    let stableTicks = 0;
-    const startedAt = Date.now();
-    const firstByteMaxMs = 28000;
-    const maxWaitMs = 120000;
-    let lastProgressAt = 0;
-
-    const timer = setInterval(() => {
-      const elapsed = Date.now() - startedAt;
-      const generating = Boolean(queryFirstVisible(adapter?.stop_selectors || []));
-      if (generating && Date.now() - lastProgressAt > 8000) {
-        // Keepalive: tells Studio the site is still thinking so its
-        // first-byte / inter-delta timeouts do not fire prematurely.
-        lastProgressAt = Date.now();
-        send({ type: "prompt_progress" });
-      }
-      if (!emitted && !generating && elapsed > firstByteMaxMs) {
-        clearInterval(timer);
-        send({
-          type: "prompt_error",
-          message:
-            "No response appeared in the browser tab within 28s. Make sure the correct site adapter (e.g. gemini / deepseek) is selected and you are signed in.",
-        });
-        return;
-      }
-      if (elapsed > maxWaitMs) {
-        clearInterval(timer);
-        if (emitted) {
-          send({ type: "prompt_done", content: emitted });
-        } else {
-          send({ type: "prompt_error", message: "Timed out waiting for chat response in browser tab." });
+    let fileInput = getImageFileInput(adapter, inputEl);
+    if (!fileInput) {
+      const openAttachments = queryFirstVisible(adapter?.attachment_button_selectors || []);
+      if (openAttachments) {
+        openAttachments.click();
+        const until = Date.now() + 2000;
+        while (!fileInput && Date.now() < until && !signal.aborted) {
+          await wait(100);
+          fileInput = getImageFileInput(adapter, inputEl);
         }
+      }
+    }
+    if (signal.aborted) return;
+    if (!fileInput) {
+      throw new Error("This chat tab has no usable image upload input. Configure the adapter's attachment selectors, or select a vision API model.");
+    }
+    const raw = atob(attachment.base64);
+    const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], "smartcore-screen.png", { type: "image/png" }));
+    fileInput.files = transfer.files;
+    fileInput.dispatchEvent(new Event("input", { bubbles: true }));
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+
+    const readySelectors = adapter?.attachment_ready_selectors || [];
+    if (!readySelectors.length) {
+      await wait(500);
+      return;
+    }
+    const until = Date.now() + 10000;
+    while (!signal.aborted && Date.now() < until) {
+      if (queryFirstVisible(readySelectors)) return;
+      await wait(150);
+    }
+    if (!signal.aborted) throw new Error("The chat page did not confirm the image attachment.");
+  }
+
+  async function runBridgePrompt({ request_id, adapter, prompt, attachment, timeout_ms, tab_url }, signal) {
+    const send = (payload) => {
+      if (!signal.aborted) void chrome.runtime.sendMessage({ request_id, ...payload }).catch(() => {});
+    };
+    let inputEl;
+    let submitted = false;
+    let draftWritten = false;
+    try {
+      if (tab_url && window.location.origin !== new URL(tab_url).origin) {
+        throw new Error("The browser tab changed sites before the prompt could be sent.");
+      }
+      const initialGate = detectHumanGate();
+      if (initialGate) {
+        send({ type: "prompt_needs_human", message: initialGate });
         return;
       }
+      const isGenerating = () => Boolean(queryFirstVisible(adapter?.stop_selectors || []));
+      if (isGenerating()) throw new Error("This tab is already generating a reply. Wait for it to finish.");
+
+      inputEl = queryFirstVisible(adapter?.input_selectors || ["textarea", "[contenteditable='true']"]);
+      if (!inputEl) throw new Error("Could not locate a visible chat prompt input on this tab.");
+      if (readPromptInput(inputEl)) throw new Error("This browser tab has an unsent draft. Send it or clear it before using the bridge.");
+
+      if (attachment) {
+        send({ type: "prompt_progress" });
+        await attachImage(attachment, adapter, inputEl, signal);
+      }
+      if (signal.aborted) return;
+      // Attaching a file may replace the composer node.
+      if (!inputEl.isConnected) {
+        inputEl = queryFirstVisible(adapter?.input_selectors || ["textarea", "[contenteditable='true']"]);
+      }
+      if (!inputEl || readPromptInput(inputEl) || isGenerating()) {
+        throw new Error("The chat input changed while preparing the request.");
+      }
+
+      const selectors = adapter?.response_selectors || [];
+      const baseline = selectors.map((selector) => {
+        const entries = readResponseEntries(selector);
+        return { texts: entries.map((entry) => entry.text).filter(Boolean), nodes: new Set(entries.map((entry) => entry.el)) };
+      });
+      setNativeInputValue(inputEl, prompt);
+      draftWritten = true;
+      let sendBtn;
+      const submitUntil = Date.now() + (attachment ? 10000 : 1000);
+      do {
+        await wait(150);
+        if (signal.aborted) return;
+        sendBtn = queryFirstVisible(adapter?.send_selectors || []);
+        if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") break;
+      } while (Date.now() < submitUntil);
 
       const gate = detectHumanGate();
       if (gate) {
-        clearInterval(timer);
         send({ type: "prompt_needs_human", message: gate });
         return;
       }
-
-      const responses = readResponses(adapter?.response_selectors || []);
-      let latest = "";
-      if (responses.length > baselineCount) {
-        latest = responses[responses.length - 1];
-      } else if (
-        (baselineCount === 0 || adapter?.single_container) &&
-        responses.length > 0 &&
-        responses[responses.length - 1] !== baselineLast
-      ) {
-        latest = responses[responses.length - 1];
+      if (!inputEl.isConnected || isGenerating() || !matchesDraft(inputEl, prompt)) {
+        throw new Error("The chat input changed before submission.");
       }
+      if (sendBtn && sendBtn.isConnected && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
+        submitted = true;
+        sendBtn.click();
+      } else if (!attachment && adapter?.submit_on_enter !== false) {
+        submitted = true;
+        triggerEnter(inputEl);
+      } else {
+        throw new Error("Could not find an enabled Send button for this request.");
+      }
+      send({ type: "prompt_progress" });
 
-      if (latest && latest !== emitted) {
-        stableTicks = 0;
-        if (!emitted || latest.startsWith(emitted)) {
-          const delta = latest.slice(emitted.length);
-          emitted = latest;
-          if (delta) {
-            send({ type: "prompt_delta", content: delta });
+      let emitted = "";
+      let sawGenerating = false;
+      let sawReplyNode = false; // a new (possibly still empty) reply container appeared
+      const startedAt = Date.now();
+      let lastChangeAt = startedAt;
+      let lastGeneratingAt = 0;
+      let lastHeartbeat = startedAt;
+      let lastGateCheck = startedAt;
+      const maxWait = Math.max(250, Number(timeout_ms) || 120000);
+      while (!signal.aborted && Date.now() - startedAt < maxWait) {
+        await waitTick(250);
+        if (signal.aborted) return;
+        let now = Date.now();
+        // body.innerText is costly on long chats; checking every 2s is plenty.
+        if (now - lastGateCheck >= 2000) {
+          lastGateCheck = now;
+          const blocked = detectHumanGate();
+          if (blocked) {
+            send({ type: "prompt_needs_human", message: blocked });
+            return;
           }
-        } else {
-          emitted = latest;
-          send({ type: "prompt_replace", content: latest });
         }
-      } else if (emitted && !generating) {
-        stableTicks += 1;
-        if (stableTicks >= 6) {
-          clearInterval(timer);
-          send({ type: "prompt_done", content: emitted });
+
+        const generating = isGenerating();
+        now = Date.now();
+        if (generating) {
+          sawGenerating = true;
+          lastGeneratingAt = now;
+        }
+        // Heartbeat even when no stop button is detected (e.g. Gemini "thinking"),
+        // so the Studio's per-step timeout only fires if this script is gone.
+        if (now - lastHeartbeat >= 5000) {
+          lastHeartbeat = now;
+          send({ type: "prompt_progress" });
+        }
+
+        let latest = "";
+        for (let i = 0; i < selectors.length; i++) {
+          const before = baseline[i].texts;
+          const entries = readResponseEntries(selectors[i]);
+          if (!sawReplyNode && entries.some((entry) => !baseline[i].nodes.has(entry.el))) sawReplyNode = true;
+          const current = entries.map((entry) => entry.text).filter(Boolean);
+          if (current.length > before.length) {
+            latest = current.at(-1);
+          } else if (adapter?.single_container && current.length && current.at(-1) !== before.at(-1)) {
+            const old = before.at(-1) || "";
+            const text = current.at(-1);
+            latest = old && text.startsWith(old + "\n") ? text.slice(old.length).trim() : text;
+          }
+          if (latest) break;
+        }
+
+        if (latest && latest !== emitted) {
+          lastChangeAt = now;
+          if (latest.startsWith(emitted)) {
+            send({ type: "prompt_delta", content: latest.slice(emitted.length) });
+          } else {
+            send({ type: "prompt_replace", content: latest });
+          }
+          emitted = latest;
+          continue;
+        }
+
+        if (emitted) {
+          const textStableFor = now - lastChangeAt;
+          if (!generating) {
+            // Text unchanged and stop button gone: the normal completion path.
+            const quietFor = now - Math.max(lastChangeAt, lastGeneratingAt);
+            if (quietFor >= (sawGenerating ? 1200 : 3000)) {
+              send({ type: "prompt_done", content: emitted });
+              return;
+            }
+          } else if (textStableFor >= (looksLikeCompleteJson(emitted) ? 6000 : 60000)) {
+            // The stop indicator can linger (or a stop selector can match a
+            // persistent element). A complete JSON tool call that stopped
+            // changing is final; anything else gets a much longer grace period.
+            send({ type: "prompt_done", content: emitted });
+            return;
+          }
+        } else if (!generating && now - startedAt >= (sawGenerating || sawReplyNode ? 90000 : 45000)) {
+          throw new Error("No new reply appeared in this browser tab. Check the selected adapter and try again.");
         }
       }
-    }, 250);
+      if (signal.aborted) return;
+      if (emitted && Date.now() - lastChangeAt >= 5000) {
+        send({ type: "prompt_done", content: emitted });
+        return;
+      }
+      throw new Error("The browser did not finish its reply before timeout.");
+    } catch (error) {
+      send({ type: "prompt_error", message: String(error?.message || error) });
+    } finally {
+      if (draftWritten && !submitted && inputEl?.isConnected && matchesDraft(inputEl, prompt)) {
+        setNativeInputValue(inputEl, "");
+      }
+    }
   }
 
   function extractPageContext() {
@@ -794,9 +1024,27 @@
       return false;
     }
 
+    if (message.type === "bridge_tick") {
+      if (activePrompt?.id === message.request_id) wakeTickWaiters();
+      return false;
+    }
+
+    if (message.type === "bridge_cancel_prompt") {
+      if (activePrompt?.id === message.request_id) activePrompt.controller.abort();
+      return false;
+    }
+
     if (message.type === "bridge_run_prompt") {
-      void runBridgePrompt(message);
+      if (activePrompt) {
+        sendResponse({ started: false, message: "A bridge request is already active in this tab." });
+        return false;
+      }
+      const run = { id: message.request_id, controller: new AbortController() };
+      activePrompt = run;
       sendResponse({ started: true });
+      void runBridgePrompt(message, run.controller.signal).finally(() => {
+        if (activePrompt === run) activePrompt = null;
+      });
       return false;
     }
 

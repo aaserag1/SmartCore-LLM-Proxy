@@ -109,7 +109,7 @@ def create_bridge_router(
     @router.post("/api/bridge/adapters")
     def api_bridge_save_adapter(body: BridgeAdapterBody) -> dict[str, Any]:
         try:
-            adapters = bridge_manager.store.save_adapter(body.id, body.model_dump())
+            adapters = bridge_manager.store.save_adapter(body.id, body.model_dump(exclude_none=True))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"adapters": list(adapters.values())}

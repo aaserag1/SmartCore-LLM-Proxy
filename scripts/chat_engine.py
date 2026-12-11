@@ -19,6 +19,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from agent_protocol import ChatInputMessage  # noqa: E402
 from check_config import (  # noqa: E402
     collect_environment_references,
     read_config,
@@ -392,7 +393,7 @@ async def stream_chat_completion(
     *,
     config_path: Path,
     environ: Mapping[str, str],
-    messages: list[dict[str, str]],
+    messages: list[ChatInputMessage],
     requested_model: str,
     gateway_url: str | None = None,
     master_key: str = "",
