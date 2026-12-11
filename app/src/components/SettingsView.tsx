@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Blocks, Check, FolderOpen, Globe, Image, Monitor, Radio, Settings, Video } from "lucide-react";
 import { api } from "../api";
 import type { CapabilityModule, Language, StudioSettings } from "../types";
+import { Panel, PanelHeader } from "./ui";
 
 interface SettingsViewProps {
   t: Record<string, string>;
@@ -18,12 +19,18 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [form, setForm] = useState<StudioSettings>(settings);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSave = async () => {
-    const updated = await api.updateSettings(form);
-    onSaved(updated);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1500);
+    setError(null);
+    try {
+      const updated = await api.updateSettings(form);
+      onSaved(updated);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save settings.");
+    }
   };
 
   const moduleIcon = (id: string) => {
@@ -38,11 +45,8 @@ export function SettingsView({
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-        <div className="mb-4 flex items-center gap-2">
-          <Settings className="h-5 w-5 text-emerald-400" />
-          <h2 className="text-base font-semibold text-white">{t.settingsTitle}</h2>
-        </div>
+      <Panel className="space-y-5 p-5 sm:p-6">
+        <PanelHeader icon={Settings} title={t.settingsTitle} />
 
         <div className="grid gap-4 md:grid-cols-2">
           <label className="space-y-1.5 text-xs">
@@ -120,12 +124,16 @@ export function SettingsView({
           {saved && <Check className="h-4 w-4" />}
           {saved ? t.saved : t.saveSettings}
         </button>
-      </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-        <h3 className="mb-4 text-base font-semibold text-white">
-          {t.capabilitiesTitle}
-        </h3>
+        {error && (
+          <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            {error}
+          </div>
+        )}
+      </Panel>
+
+      <Panel className="space-y-5 p-5 sm:p-6">
+        <PanelHeader icon={Blocks} tone="cyan" title={t.capabilitiesTitle} />
         <div className="grid gap-3 md:grid-cols-2">
           {capabilities.map((mod) => (
             <div
@@ -148,7 +156,7 @@ export function SettingsView({
             </div>
           ))}
         </div>
-      </div>
+      </Panel>
     </div>
   );
 }

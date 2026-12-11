@@ -259,6 +259,7 @@ function renderAttachedTabs(attachedTabs) {
         attached: true,
         enabled: !t.enabled,
         adapterId: t.adapter_id,
+        manualAdapter: Boolean(t.manual_adapter),
       });
       await refreshBridgeState();
     };

@@ -37,6 +37,16 @@ IGNORED_DIRS = {
     "target",
 }
 
+SENSITIVE_DIR_NAMES = {
+    ".git",
+    ".smartcore",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+}
+
 SENSITIVE_BASENAMES = {
     ".env",
     ".env.local",
@@ -78,8 +88,22 @@ def validate_workspace_root(raw_path: str) -> Path:
     if candidate.parent == candidate:
         raise ValueError("Refusing to mount the entire filesystem/drive root as a workspace.")
     lowered = str(candidate).lower().rstrip("\\/")
-    blocked_roots = {"c:\\windows", "c:\\program files", "c:\\program files (x86)", "/etc", "/usr", "/bin", "/system"}
-    if lowered in blocked_roots or lowered.startswith("c:\\windows\\"):
+    win_root = os.environ.get("SystemRoot", "").strip().lower().rstrip("\\/")
+    blocked_roots = {
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/system",
+    }
+    if win_root:
+        blocked_roots.add(win_root)
+    if lowered in blocked_roots or any(
+        lowered.startswith(f"{blocked}\\") or lowered.startswith(f"{blocked}/")
+        for blocked in blocked_roots
+    ):
         raise ValueError(f"System directory cannot be used as a chat workspace: {candidate}")
 
     return candidate
@@ -100,8 +124,12 @@ def resolve_workspace_path(root: Path, rel_path: str, *, allow_sensitive: bool =
     if not resolved.is_relative_to(root):
         raise ValueError(f"Path traversal outside workspace blocked: {rel_path!r}")
 
-    if not allow_sensitive and is_sensitive_file(resolved):
-        raise ValueError(f"Access to sensitive secret/key file {resolved.name!r} is protected.")
+    if not allow_sensitive:
+        rel_parts = [part.lower() for part in resolved.relative_to(root).parts]
+        if any(part in SENSITIVE_DIR_NAMES for part in rel_parts):
+            raise ValueError(f"Access to protected internal directory in {rel_path!r} is blocked.")
+        if is_sensitive_file(resolved):
+            raise ValueError(f"Access to sensitive secret/key file {resolved.name!r} is protected.")
 
     return resolved
 
@@ -139,7 +167,11 @@ def list_workspace_tree(
             if len(entries) >= max_entries:
                 truncated = True
                 return
-            if child.name in IGNORED_DIRS or is_sensitive_file(child):
+            if (
+                child.name in IGNORED_DIRS
+                or child.name in SENSITIVE_DIR_NAMES
+                or is_sensitive_file(child)
+            ):
                 continue
             rel = child.relative_to(root).as_posix()
             is_dir = child.is_dir()
@@ -236,7 +268,11 @@ def search_workspace_text(
         for child in children:
             if len(matches) >= max_matches:
                 return
-            if child.name in IGNORED_DIRS or is_sensitive_file(child):
+            if (
+                child.name in IGNORED_DIRS
+                or child.name in SENSITIVE_DIR_NAMES
+                or is_sensitive_file(child)
+            ):
                 continue
             if child.is_dir():
                 _scan(child, depth + 1)
@@ -301,9 +337,20 @@ def preview_file_edit_diff(
     target = resolve_workspace_path(root, rel_path)
     if not target.is_file():
         raise ValueError(f"Cannot edit missing file: {rel_path}")
-    original = target.read_text(encoding="utf-8", errors="replace")
+    # Decode bytes directly (no newline translation) and refuse lossy decoding,
+    # so writing the result back preserves line endings and every other byte.
+    try:
+        original = target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{rel_path} is not valid UTF-8; refusing to edit it.") from exc
     if not target_text:
         raise ValueError("Edit 'target' text cannot be empty.")
+    if target_text not in original and "\r\n" in original:
+        # Models usually emit LF snippets; match them against CRLF files.
+        crlf_target = target_text.replace("\r\n", "\n").replace("\n", "\r\n")
+        if crlf_target in original:
+            target_text = crlf_target
+            replacement_text = replacement_text.replace("\r\n", "\n").replace("\n", "\r\n")
     if target_text not in original:
         raise ValueError(f"Target snippet not found in {rel_path}.")
     updated = original.replace(target_text, replacement_text, 1)
@@ -449,18 +496,25 @@ class WorkspaceManager:
             raise ValueError(f"Workspace action {action_id!r} not found.")
         if action["status"] != "pending":
             raise ValueError(f"Workspace action is already {action['status']}.")
-
-        root = validate_workspace_root(str(action["workspace_root"]))
-        tool_name = str(action["tool"])
-        args = dict(action.get("args") or {})
+        # Claim the action before the first await so a concurrent approve of the
+        # same id sees a non-pending status and cannot execute it a second time.
+        action["status"] = "running"
 
         try:
+            root = validate_workspace_root(str(action["workspace_root"]))
+            tool_name = str(action["tool"])
+            args = dict(action.get("args") or {})
+
             if tool_name == "write_file":
                 rel_path = str(args.get("path") or "")
                 content = str(args.get("content") or "")
                 target = resolve_workspace_path(root, rel_path)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                if target.is_file() and b"\r\n" in target.read_bytes()[:65536]:
+                    # Keep the existing file's CRLF convention.
+                    content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+                # Write bytes verbatim: text mode would translate newlines per-OS.
+                target.write_bytes(content.encode("utf-8"))
                 action["status"] = "executed"
                 action["output"] = f"Wrote {len(content)} characters to {target.relative_to(root).as_posix()}."
             elif tool_name == "edit_file":
@@ -472,7 +526,7 @@ class WorkspaceManager:
                     str(args.get("replacement") or ""),
                 )
                 target = resolve_workspace_path(root, rel_path)
-                target.write_text(updated, encoding="utf-8")
+                target.write_bytes(updated.encode("utf-8"))
                 action["status"] = "executed"
                 action["output"] = f"Edited {target.relative_to(root).as_posix()} cleanly."
             elif tool_name == "run_command":
@@ -699,9 +753,10 @@ async def run_workspace_chat_turn(
 
         if tool == "read_file":
             rel = str(decision.get("path") or "")
-            s_line = int(decision.get("start_line") or 1)
-            e_line = int(decision.get("end_line") or 180)
             try:
+                # Inside the try: model-supplied values like "ten" must not abort the stream.
+                s_line = int(decision.get("start_line") or 1)
+                e_line = int(decision.get("end_line") or 180)
                 res = read_workspace_file(
                     workspace_root, rel, start_line=s_line, end_line=e_line, max_chars=9000
                 )

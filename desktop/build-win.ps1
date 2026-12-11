@@ -36,6 +36,16 @@ try {
         --hidden-import metrics_callback `
         --hidden-import presets `
         --hidden-import stats `
+        --hidden-import studio_admin_routes `
+        --hidden-import studio_bridge_routes `
+        --hidden-import studio_browser_routes `
+        --hidden-import studio_chat_routes `
+        --hidden-import studio_computer_routes `
+        --hidden-import studio_media_routes `
+        --hidden-import studio_gateway_api `
+        --hidden-import studio_models `
+        --hidden-import studio_workspace_routes `
+        --hidden-import studio_runtime `
         --hidden-import start_proxy `
         --hidden-import web_bridge `
         --hidden-import workspace_agent `

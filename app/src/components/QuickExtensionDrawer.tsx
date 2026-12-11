@@ -37,6 +37,13 @@ export function QuickExtensionDrawer({
   onRefreshBridge,
 }: QuickExtensionDrawerProps) {
   const [subTab, setSubTab] = useState<"companion" | "install">(initialTab);
+  const [selectedModel, setSelectedModel] = useState(models[0] || "smart-core");
+  const [contextSource, setContextSource] = useState<"auto" | "browser" | "workspace" | "none">("auto");
+  const [prompt, setPrompt] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) setSubTab(initialTab);
@@ -49,14 +56,7 @@ export function QuickExtensionDrawer({
         setSelectedModel(hasBridge);
       }
     }
-  }, [bridgeStatus?.bridge_models.length]);
-  const [selectedModel, setSelectedModel] = useState(models[0] || "smart-core");
-  const [contextSource, setContextSource] = useState<"auto" | "browser" | "workspace" | "none">("auto");
-  const [prompt, setPrompt] = useState("");
-  const [answer, setAnswer] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  }, [bridgeStatus?.bridge_models, models, selectedModel]);
 
   if (!open) return null;
 

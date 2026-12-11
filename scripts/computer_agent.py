@@ -828,7 +828,17 @@ class ComputerUseManager:
                 parts.append(f"path={args['path']}")
             if args.get("url"):
                 parts.append(f"url={args['url']}")
-            return "Launch " + (", ".join(parts) or "target"), risk
+            raw_args = args.get("args")
+            if isinstance(raw_args, list) and raw_args:
+                rendered_args = " ".join(str(a) for a in raw_args if str(a).strip())
+                if rendered_args:
+                    parts.append(f"args={rendered_args}")
+                    if assess_terminal_risk(f"{args.get('app') or ''} {rendered_args}") == "high":
+                        risk = "high"
+            preview_text = "Launch " + (", ".join(parts) or "target")
+            if risk == "high":
+                preview_text = f"[HIGH RISK COMMAND - REVIEW CAREFULLY]\n{preview_text}"
+            return preview_text, risk
 
         if tool_name == "mouse_action":
             act = str(args.get("action") or "click")
@@ -927,6 +937,8 @@ class ComputerUseManager:
                 raise ValueError(f"Computer action is already {action['status']}.")
             tool_name = str(action["tool"])
             args = dict(action["args"])
+            # Claim under the lock so a concurrent approve cannot run it again.
+            action["status"] = "running"
 
         runner = executor or self._run_tool_sync
         try:
@@ -1090,8 +1102,9 @@ async def run_computer_chat_turn(
             continue
 
         if tool == "list_processes":
-            lim = int(decision.get("limit") or 25)
             try:
+                # Inside the try: a non-numeric model-supplied limit must not abort the stream.
+                lim = int(decision.get("limit") or 25)
                 procs = await asyncio.to_thread(list_processes, lim)
                 summary = f"Listed top {len(procs)} running processes"
                 obs_json = json.dumps(procs, ensure_ascii=False)

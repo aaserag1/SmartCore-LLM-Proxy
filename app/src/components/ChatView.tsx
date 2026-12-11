@@ -3,13 +3,16 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Copy,
   FileCode2,
   Folder,
   FolderOpen,
   Globe,
   KeyRound,
   MessageSquarePlus,
+  Menu,
   Monitor,
+  Search,
   Send,
   ShieldAlert,
   Sparkles,
@@ -31,6 +34,7 @@ import type {
   WorkspaceRecentFolder,
   WorkspaceTreeResponse,
 } from "../types";
+import { Button } from "./ui";
 
 interface ChatViewProps {
   t: Record<string, string>;
@@ -54,6 +58,7 @@ export function ChatView({
   onStatsRefresh,
 }: ChatViewProps) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationQuery, setConversationQuery] = useState("");
   const [activeChat, setActiveChat] = useState<ConversationDetail | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>(models[0] || "smart-core");
   const [preferredProvider, setPreferredProvider] = useState<string>("");
@@ -62,6 +67,7 @@ export function ChatView({
   const [useComputer, setUseComputer] = useState(false);
   const [allowMutations, setAllowMutations] = useState(true);
   const [showExplorer, setShowExplorer] = useState(true);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [showPathModal, setShowPathModal] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [previewFile, setPreviewFile] = useState<WorkspaceFileReadResponse | null>(null);
@@ -95,19 +101,23 @@ export function ChatView({
   };
 
   const loadList = async () => {
-    const res = await api.listChats();
-    setConversations(res.conversations);
-    if (!activeChat && res.conversations.length > 0) {
-      const detail = await api.getChat(res.conversations[0].id);
-      setActiveChat(detail);
-      const bridgeList = models.filter((m) => m.startsWith("bridge/"));
-      const hasKeys = (keyInventory?.providers ?? []).some((p) => p.configured);
-      if (!hasKeys && bridgeList.length > 0) {
-        setSelectedModel(bridgeList[0]);
-      } else {
-        setSelectedModel(detail.model || models[0] || "smart-core");
+    try {
+      const res = await api.listChats();
+      setConversations(res.conversations);
+      if (!activeChat && res.conversations.length > 0) {
+        const detail = await api.getChat(res.conversations[0].id);
+        setActiveChat(detail);
+        const bridgeList = models.filter((m) => m.startsWith("bridge/"));
+        const hasKeys = (keyInventory?.providers ?? []).some((p) => p.configured);
+        if (!hasKeys && bridgeList.length > 0) {
+          setSelectedModel(bridgeList[0]);
+        } else {
+          setSelectedModel(detail.model || models[0] || "smart-core");
+        }
+        void loadActions(detail.id);
       }
-      void loadActions(detail.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.failedToSend);
     }
   };
 
@@ -119,36 +129,65 @@ export function ChatView({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [activeChat?.messages.length, streamingText, streamingTrace.length]);
 
+  useEffect(() => {
+    if (!showPathModal && !previewFile) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowPathModal(false);
+        setPreviewFile(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showPathModal, previewFile]);
+
   const handleCreateChat = async () => {
+    if (sending) return;
     setError(null);
-    const created = await api.createChat(t.newChat, selectedModel);
-    const detail = await api.getChat(created.id);
-    setConversations((prev) => [created, ...prev]);
-    setActiveChat(detail);
-    setActionsMap({});
+    try {
+      const created = await api.createChat(t.newChat, selectedModel);
+      const detail = await api.getChat(created.id);
+      setConversations((prev) => [created, ...prev]);
+      setActiveChat(detail);
+      setActionsMap({});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.failedToSend);
+    }
   };
 
   const handleSelectChat = async (id: string) => {
+    if (sending) return;
     setError(null);
-    const detail = await api.getChat(id);
-    setActiveChat(detail);
-    if (detail.model) setSelectedModel(detail.model);
-    void loadActions(id);
+    setHistoryOpen(false);
+    try {
+      const detail = await api.getChat(id);
+      setActiveChat(detail);
+      if (detail.model) setSelectedModel(detail.model);
+      void loadActions(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.failedToSend);
+    }
   };
 
   const handleDeleteChat = async (id: string) => {
-    await api.deleteChat(id);
-    const remaining = conversations.filter((c) => c.id !== id);
-    setConversations(remaining);
-    if (activeChat?.id === id) {
-      if (remaining.length > 0) {
-        const nextDetail = await api.getChat(remaining[0].id);
-        setActiveChat(nextDetail);
-        void loadActions(nextDetail.id);
-      } else {
-        setActiveChat(null);
-        setActionsMap({});
+    if (sending) return;
+    setError(null);
+    try {
+      await api.deleteChat(id);
+      const remaining = conversations.filter((c) => c.id !== id);
+      setConversations(remaining);
+      if (activeChat?.id === id) {
+        if (remaining.length > 0) {
+          const nextDetail = await api.getChat(remaining[0].id);
+          setActiveChat(nextDetail);
+          void loadActions(nextDetail.id);
+        } else {
+          setActiveChat(null);
+          setActionsMap({});
+        }
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.failedToSend);
     }
   };
 
@@ -161,7 +200,7 @@ export function ChatView({
           await onAttachWorkspace(picked);
           setShowExplorer(true);
         } catch (err) {
-          setError(err instanceof Error ? err.message : "Could not open folder.");
+          setError(err instanceof Error ? err.message : t.couldNotOpenFolder);
         }
       }
       return;
@@ -177,7 +216,7 @@ export function ChatView({
       setShowPathModal(false);
       setShowExplorer(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Invalid folder path.");
+      setError(err instanceof Error ? err.message : t.invalidFolderPath);
     }
   };
 
@@ -198,7 +237,7 @@ export function ChatView({
         await onAttachWorkspace(activeWorkspace.root);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to approve action.");
+      setError(err instanceof Error ? err.message : t.approveActionFailed);
     } finally {
       setBusyActionId(null);
     }
@@ -213,7 +252,7 @@ export function ChatView({
         : await api.rejectWorkspaceAction(actionId);
       setActionsMap((prev) => ({ ...prev, [updated.id]: updated }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reject action.");
+      setError(err instanceof Error ? err.message : t.rejectActionFailed);
     } finally {
       setBusyActionId(null);
     }
@@ -225,6 +264,9 @@ export function ChatView({
     keyInventory?.providers.filter((p) => p.configured) ?? [];
   const selectedProviderEntry = configuredProviders.find(
     (p) => p.provider === preferredProvider
+  );
+  const filteredConversations = conversations.filter((conversation) =>
+    conversation.title.toLowerCase().includes(conversationQuery.trim().toLowerCase())
   );
 
   useEffect(() => {
@@ -333,9 +375,12 @@ export function ChatView({
       onStatsRefresh();
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        setError("Stopped.");
+        setError(t.generationStopped);
+        if (activeChat?.id) {
+          void api.getChat(activeChat.id).then(setActiveChat).catch(() => undefined);
+        }
       } else {
-        setError(err instanceof Error ? err.message : "Failed to send message.");
+        setError(err instanceof Error ? err.message : t.failedToSend);
       }
     } finally {
       abortRef.current = null;
@@ -348,16 +393,33 @@ export function ChatView({
   };
 
   return (
-    <div className="grid h-[calc(100vh-8.5rem)] min-h-[540px] grid-cols-1 gap-4 lg:grid-cols-12">
-      {/* Left Sidebar: Chat History + Workspace File Explorer */}
-      <div className="glass-card flex flex-col gap-3 rounded-2xl p-3 lg:col-span-3 overflow-hidden">
+    <div className="relative grid h-[calc(100dvh-8rem)] min-h-[540px] grid-cols-1 gap-4 lg:grid-cols-12">
+      {historyOpen && (
         <button
-          onClick={handleCreateChat}
-          className="inline-flex w-full shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+          type="button"
+          aria-label={t.closeMenu}
+          onClick={() => setHistoryOpen(false)}
+          className="fixed inset-0 z-40 bg-slate-950/70 backdrop-blur-sm lg:hidden"
+        />
+      )}
+      {/* Conversation rail: docked on desktop, accessible as a drawer on mobile. */}
+      <aside
+        aria-label={t.chatHistory}
+        className={`glass-card flex flex-col gap-3 overflow-hidden rounded-2xl p-3 lg:col-span-3 ${
+          historyOpen ? "fixed inset-y-3 start-3 z-50 w-[min(88vw,22rem)]" : "hidden"
+        } lg:relative lg:inset-auto lg:z-auto lg:flex lg:w-auto`}
+      >
+        <Button
+          variant="primary"
+          className="w-full"
+          icon={<MessageSquarePlus className="h-4 w-4" />}
+          onClick={() => {
+            setHistoryOpen(false);
+            void handleCreateChat();
+          }}
         >
-          <MessageSquarePlus className="h-4 w-4" />
           {t.newChat}
-        </button>
+        </Button>
 
         {/* Workspace Folder Section */}
         <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-2.5 text-xs">
@@ -372,14 +434,14 @@ export function ChatView({
                   onClick={() => setShowExplorer((v) => !v)}
                   className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
                 >
-                  {showExplorer ? "Hide" : "Files"}
+                  {showExplorer ? t.hideFiles : t.showFiles}
                 </button>
               )}
               <button
                 onClick={() => void handlePickFolder()}
                 className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
               >
-                {activeWorkspace ? "Switch" : t.selectFolder}
+                {activeWorkspace ? t.switchFolder : t.selectFolder}
               </button>
             </div>
           </div>
@@ -431,7 +493,7 @@ export function ChatView({
                           }
                         }}
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-start"
-                        title={entry.kind === "file" ? `Click to insert @${entry.path}` : entry.path}
+                        title={entry.kind === "file" ? `${t.insertFile}: @${entry.path}` : entry.path}
                       >
                         {entry.kind === "dir" ? (
                           <Folder className="h-3 w-3 shrink-0 text-amber-300" />
@@ -450,7 +512,7 @@ export function ChatView({
                           }
                           className="shrink-0 text-[10px] text-slate-500 hover:text-cyan-300"
                         >
-                          View
+                          {t.viewFile}
                         </button>
                       )}
                     </div>
@@ -466,12 +528,26 @@ export function ChatView({
         </div>
 
         {/* Conversations List */}
-        <div className="flex-1 space-y-1.5 overflow-y-auto">
-          {conversations.map((conv) => {
+        <label className="flex h-10 shrink-0 items-center gap-2 rounded-xl border border-white/[0.07] bg-slate-950/45 px-3 text-slate-500 focus-within:border-emerald-300/25">
+          <Search className="h-4 w-4 shrink-0" />
+          <input
+            type="search"
+            aria-label={t.chatHistory}
+            value={conversationQuery}
+            onChange={(event) => setConversationQuery(event.target.value)}
+            placeholder={t.chatSearchPlaceholder}
+            className="min-w-0 flex-1 bg-transparent text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none"
+          />
+        </label>
+        <div role="list" aria-label={t.chatHistory} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+          {filteredConversations.length === 0 ? (
+            <p className="px-3 py-4 text-center text-xs text-slate-500">{t.noConversationsMatch}</p>
+          ) : filteredConversations.map((conv) => {
             const active = conv.id === activeChat?.id;
             return (
               <div
                 key={conv.id}
+                role="listitem"
                 className={`group flex items-center justify-between rounded-xl px-3 py-2 text-sm transition ${
                   active
                     ? "bg-slate-800 text-white"
@@ -479,15 +555,19 @@ export function ChatView({
                 }`}
               >
                 <button
+                  type="button"
+                  aria-current={active ? "page" : undefined}
                   onClick={() => void handleSelectChat(conv.id)}
                   className="min-w-0 flex-1 truncate text-start"
                 >
                   {conv.title}
                 </button>
                 <button
+                  type="button"
+                  aria-label={`${t.deleteChat}: ${conv.title}`}
                   onClick={() => void handleDeleteChat(conv.id)}
                   title={t.deleteChat}
-                  className="ms-2 text-slate-500 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+                  className="ms-2 rounded-lg p-1 text-slate-500 transition hover:bg-rose-400/10 hover:text-rose-300 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -495,21 +575,41 @@ export function ChatView({
             );
           })}
         </div>
-      </div>
+      </aside>
 
-      {/* Main Chat Panel */}
-      <div className="glass-card flex flex-col rounded-2xl lg:col-span-9 overflow-hidden">
-        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 px-4 py-3 text-xs">
-          <div className="flex items-center gap-1.5">
+      {/* Main conversation canvas */}
+      <section className="glass-card flex min-h-0 flex-col overflow-hidden rounded-2xl lg:col-span-9">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.07] bg-slate-950/[0.18] px-3 py-3 text-xs sm:px-4 sm:py-3.5">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <button
+              type="button"
+              aria-label={t.chatHistory}
+              aria-expanded={historyOpen}
+              onClick={() => setHistoryOpen(true)}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-white/[0.08] bg-white/[0.03] text-slate-300 transition hover:bg-white/[0.07] lg:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <h2 className="truncate text-sm font-semibold text-slate-100">{activeChat?.title || t.newChat}</h2>
+              <p className="mt-1 inline-flex max-w-full items-center gap-1.5 truncate rounded-lg border border-white/[0.06] bg-white/[0.025] px-2 py-0.5 text-[10px] font-medium text-slate-400">
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${selectedModel.startsWith("bridge/") ? "bg-cyan-300" : "bg-emerald-300"}`} />
+                <span className="truncate">{selectedModel}</span>
+              </p>
+            </div>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
             <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
             <span className="text-slate-400">{t.modelGroup}:</span>
             <select
+              aria-label={t.modelGroup}
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100 focus:border-emerald-500 focus:outline-none"
+              className="min-h-9 min-w-0 max-w-[48vw] rounded-xl border border-white/[0.09] bg-slate-950/75 px-3 py-2 text-xs text-slate-100 transition focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 sm:max-w-52"
             >
               {bridgeModels.length > 0 && (
-                <optgroup label="🌐 Web Chat Bridge">
+                <optgroup label={`🌐 ${t.bridgeModelsGroup}`}>
                   {bridgeModels.map((m) => (
                     <option key={m} value={m}>
                       {m}
@@ -517,7 +617,7 @@ export function ChatView({
                   ))}
                 </optgroup>
               )}
-              <optgroup label="🔑 API Models">
+              <optgroup label={`🔑 ${t.apiModelsGroup}`}>
                 {(apiModels.length > 0 ? apiModels : ["smart-core", "smart-reasoning"]).map(
                   (m) => (
                     <option key={m} value={m}>
@@ -533,12 +633,13 @@ export function ChatView({
             <KeyRound className="h-3.5 w-3.5 text-cyan-400" />
             <span className="text-slate-400">{t.providerOverride}:</span>
             <select
+              aria-label={t.providerOverride}
               value={preferredProvider}
               onChange={(e) => {
                 setPreferredProvider(e.target.value);
                 setPreferredKeyIndex(null);
               }}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100 focus:border-emerald-500 focus:outline-none"
+              className="min-h-9 min-w-0 max-w-[48vw] rounded-xl border border-white/[0.09] bg-slate-950/75 px-3 py-2 text-xs text-slate-100 transition focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 sm:max-w-52"
             >
               <option value="">{t.autoFallback}</option>
               <option value="web_bridge">{t.webBridgeProvider}</option>
@@ -554,11 +655,12 @@ export function ChatView({
             <div className="flex items-center gap-1.5">
               <span className="text-slate-400">{t.keySlot}:</span>
               <select
+                aria-label={t.keySlot}
                 value={preferredKeyIndex ?? ""}
                 onChange={(e) =>
                   setPreferredKeyIndex(e.target.value ? Number(e.target.value) : null)
                 }
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100 focus:border-emerald-500 focus:outline-none"
+                className="min-h-9 min-w-0 max-w-[48vw] rounded-xl border border-white/[0.09] bg-slate-950/75 px-3 py-2 text-xs text-slate-100 transition focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 sm:max-w-52"
               >
                 <option value="">{t.autoKey}</option>
                 {selectedProviderEntry.keys.map((k) => (
@@ -572,45 +674,63 @@ export function ChatView({
 
           <div className="ms-auto flex items-center gap-1.5">
             <button
+              type="button"
+              aria-pressed={useComputer}
               onClick={() => {
                 setUseComputer((v) => !v);
                 if (!useComputer) setUseBrowser(false);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
+              className={`inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
                 useComputer
-                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                  : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+                  ? "border-emerald-300/25 bg-emerald-300/[0.08] text-emerald-200"
+                  : "border-white/[0.08] bg-white/[0.025] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
               }`}
             >
               <Monitor className="h-3.5 w-3.5" />
               {t.useComputerTool}
             </button>
             <button
+              type="button"
+              aria-pressed={useBrowser}
               onClick={() => {
                 setUseBrowser((v) => !v);
                 if (!useBrowser) setUseComputer(false);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
+              className={`inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
                 useBrowser
-                  ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-300"
-                  : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+                  ? "border-cyan-300/25 bg-cyan-300/[0.08] text-cyan-200"
+                  : "border-white/[0.08] bg-white/[0.025] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
               {t.useBrowserTool}
             </button>
           </div>
+          </div>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        <div role="log" aria-live="polite" aria-relevant="additions" className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3 sm:p-5">
           {!activeChat || (activeChat.messages.length === 0 && !streamingText && streamingTrace.length === 0) ? (
             <div className="flex h-full flex-col items-center justify-center text-center">
-              <div className="mb-3 rounded-2xl bg-emerald-500/10 p-3 text-emerald-400 ring-1 ring-emerald-500/20">
+              <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-gradient-to-br from-emerald-400/15 to-cyan-400/10 text-emerald-200 ring-1 ring-emerald-300/15 shadow-lg shadow-emerald-500/[0.06]">
                 <Bot className="h-7 w-7" />
               </div>
               <h3 className="text-base font-semibold text-white">{t.emptyChatTitle}</h3>
-              <p className="mt-1 max-w-md text-sm text-slate-400">{t.emptyChatDesc}</p>
-              <p className="mt-2 rounded-lg bg-slate-800/70 px-3 py-1 text-xs text-cyan-300">
+              <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-400">{t.emptyChatDesc}</p>
+              <div className="mt-4 flex max-w-2xl flex-wrap justify-center gap-2">
+                {[t.starterExplain, t.starterSummarize, t.starterPlan].map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => setInput(prompt)}
+                    className="inline-flex min-h-9 items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-start text-[11px] text-slate-300 transition hover:border-emerald-300/20 hover:bg-emerald-300/[0.06] hover:text-emerald-100"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-4 rounded-lg border border-cyan-300/10 bg-cyan-300/[0.04] px-3 py-1.5 text-xs text-cyan-200">
                 {t.chatToolsHint}
               </p>
             </div>
@@ -680,16 +800,17 @@ export function ChatView({
                 }}
                 className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
               >
-                Use Browser Bridge ({bridgeModels[0]})
+                {t.useBridgeModel} ({bridgeModels[0]})
               </button>
             )}
           </div>
         )}
 
-        <div className="border-t border-slate-800 p-3">
+        <div className="border-t border-white/[0.07] bg-slate-950/[0.2] p-3 sm:p-4">
           <div className="flex items-end gap-2">
             <textarea
               rows={2}
+              aria-label={t.chatPlaceholder}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
@@ -703,39 +824,41 @@ export function ChatView({
                   ? `${t.chatPlaceholder} (@file in ${activeWorkspace.name})`
                   : t.chatPlaceholder
               }
-              className="flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+              className="min-h-12 flex-1 resize-none rounded-2xl border border-white/[0.09] bg-slate-950/75 px-4 py-3 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-emerald-300/40 focus:outline-none focus:ring-2 focus:ring-emerald-300/10 disabled:opacity-60"
             />
             {sending ? (
-              <button
+              <Button
+                variant="danger"
+                icon={<X className="h-4 w-4" />}
                 onClick={() => abortRef.current?.abort()}
-                className="inline-flex h-11 items-center gap-2 rounded-xl bg-rose-500/20 px-4 text-sm font-medium text-rose-300 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
               >
-                <X className="h-4 w-4" />
-                Stop
-              </button>
+                {t.stopGeneration}
+              </Button>
             ) : (
-              <button
-                onClick={() => void handleSend()}
+              <Button
+                variant="primary"
                 disabled={!input.trim()}
-                className="inline-flex h-11 items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                icon={<Send className="h-4 w-4" />}
+                onClick={() => void handleSend()}
               >
-                <Send className="h-4 w-4" />
                 {t.send}
-              </button>
+              </Button>
             )}
           </div>
         </div>
-      </div>
+      </section>
 
       {/* Folder Path Modal (Web Browser Fallback) */}
       {showPathModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div className="glass-card w-full max-w-lg rounded-2xl p-5 space-y-4">
+          <div role="dialog" aria-modal="true" aria-labelledby="workspace-path-dialog-title" className="glass-card w-full max-w-lg space-y-4 rounded-2xl p-5">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">{t.selectFolder}</h3>
+              <h3 id="workspace-path-dialog-title" className="text-sm font-bold text-white">{t.selectFolder}</h3>
               <button
+                type="button"
+                aria-label={t.closeMenu}
                 onClick={() => setShowPathModal(false)}
-                className="text-slate-400 hover:text-white"
+                className="grid h-9 w-9 place-items-center rounded-xl text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -745,19 +868,19 @@ export function ChatView({
                 dir="ltr"
                 value={manualPath}
                 onChange={(e) => setManualPath(e.target.value)}
-                placeholder="C:\Users\...\my-project"
+                placeholder={t.workspacePathPlaceholder}
                 className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
               />
               <button
                 onClick={() => void handleAttachManual(manualPath)}
                 className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
               >
-                Open
+                {t.open}
               </button>
             </div>
             {recentWorkspaces.length > 0 && (
               <div className="space-y-1.5 text-xs">
-                <div className="text-slate-400">Recent folders:</div>
+                <div className="text-slate-400">{t.recentFolders}</div>
                 {recentWorkspaces.map((w) => (
                   <button
                     key={w.path}
@@ -779,14 +902,16 @@ export function ChatView({
       {/* File Preview Modal */}
       {previewFile && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div className="glass-card flex max-h-[80vh] w-full max-w-2xl flex-col rounded-2xl p-5">
+          <div role="dialog" aria-modal="true" aria-label={previewFile.path} className="glass-card flex max-h-[80vh] w-full max-w-2xl flex-col rounded-2xl p-5">
             <div className="mb-3 flex items-center justify-between">
               <code dir="ltr" className="text-xs font-semibold text-cyan-300">
                 {previewFile.path} ({previewFile.total_lines} lines)
               </code>
               <button
+                type="button"
+                aria-label={t.closeMenu}
                 onClick={() => setPreviewFile(null)}
-                className="text-slate-400 hover:text-white"
+                className="grid h-9 w-9 place-items-center rounded-xl text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -853,23 +978,52 @@ function MessageBubble({
   onContinueWithResult: (act: WorkspaceAction) => void;
 }) {
   const isUser = message.role === "user";
+  const [copied, setCopied] = useState(false);
   const toolTrace = message.meta?.tool_trace ?? [];
   const rawActions = message.meta?.pending_actions ?? [];
 
+  const copyMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard access can be disabled by the host browser.
+    }
+  };
+
   return (
-    <div className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
+    <div className={`group flex items-start gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
       {!isUser && (
         <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
           <Bot className="h-4 w-4" />
         </div>
       )}
       <div
-        className={`max-w-[84%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+        className={`max-w-[88%] rounded-2xl border px-4 py-3 text-[13px] leading-relaxed shadow-sm sm:max-w-[82%] sm:text-sm ${
           isUser
-            ? "bg-emerald-600/20 text-slate-100 ring-1 ring-emerald-500/30"
-            : "bg-slate-800/70 text-slate-100 ring-1 ring-slate-700/80"
+            ? "border-emerald-300/15 bg-gradient-to-br from-emerald-400/[0.14] to-cyan-400/[0.05] text-slate-100"
+            : "border-white/[0.07] bg-white/[0.035] text-slate-100"
         }`}
       >
+        {!isUser && (
+          <div className="mb-2.5 flex items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-200">
+              <Sparkles className="h-3.5 w-3.5" />
+              {t.assistantName}
+            </span>
+            <button
+              type="button"
+              aria-label={copied ? t.copied : t.copy}
+              title={copied ? t.copied : t.copy}
+              onClick={() => void copyMessage()}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[10px] text-slate-500 transition hover:bg-white/[0.06] hover:text-slate-200 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copied ? t.copied : t.copy}</span>
+            </button>
+          </div>
+        )}
         {!isUser && toolTrace.length > 0 && (
           <div className="mb-2.5 space-y-1 rounded-xl border border-slate-700/70 bg-slate-950/70 p-2 text-[11px]">
             {toolTrace.map((tr) => (

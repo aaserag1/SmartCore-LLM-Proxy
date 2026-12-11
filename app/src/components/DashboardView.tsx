@@ -213,7 +213,7 @@ export function DashboardView({
               >
                 {presets.map((p) => (
                   <option key={p.name} value={p.name}>
-                    Preset: {p.name}
+                    {t.dashboardPresetLabel}: {p.name}
                   </option>
                 ))}
               </select>
@@ -262,42 +262,42 @@ export function DashboardView({
           <QuickActionCard
             icon={<Terminal className="h-5 w-5 text-emerald-300" />}
             title={t.navComputer}
-            subtitle="Apps · Terminal · Screen"
+            subtitle={t.quickComputerSubtitle}
             accent="hover:border-emerald-500/40"
             onClick={() => onNavigateTab("computer")}
           />
           <QuickActionCard
             icon={<FolderOpen className="h-5 w-5 text-emerald-300" />}
             title={t.openFolderChat}
-            subtitle={recentWorkspaces[0]?.name || "@file + Approvals"}
+            subtitle={recentWorkspaces[0]?.name || t.workspaceApprovalsSubtitle}
             accent="hover:border-emerald-500/40"
             onClick={() => onOpenFolderInChat()}
           />
           <QuickActionCard
             icon={<Puzzle className="h-5 w-5 text-cyan-300" />}
             title={t.quickExtensionTitle}
-            subtitle={`${bridgeStatus?.connected_extensions ?? 0} Connected`}
+            subtitle={`${bridgeStatus?.connected_extensions ?? 0} ${t.connectedCount}`}
             accent="hover:border-cyan-500/40"
             onClick={() => onOpenQuickAddon("install")}
           />
           <QuickActionCard
             icon={<Radio className="h-5 w-5 text-indigo-300" />}
             title={t.navBridge}
-            subtitle={`${bridgeStatus?.targets.length ?? 0} Active Tabs`}
+            subtitle={`${bridgeStatus?.targets.length ?? 0} ${t.activeTabsCount}`}
             accent="hover:border-indigo-500/40"
             onClick={() => onNavigateTab("bridge")}
           />
           <QuickActionCard
             icon={<Globe className="h-5 w-5 text-sky-300" />}
             title={t.navBrowser}
-            subtitle={browserState?.active ? browserState.engine : "Playwright Ready"}
+            subtitle={browserState?.active ? browserState.engine : t.browserReady}
             accent="hover:border-sky-500/40"
             onClick={() => onNavigateTab("browser")}
           />
           <QuickActionCard
             icon={<ImageIcon className="h-5 w-5 text-amber-300" />}
             title={t.navImages}
-            subtitle="BYOK Gemini / OpenAI / fal"
+            subtitle={t.mediaProvidersShort}
             accent="hover:border-amber-500/40"
             onClick={() => onNavigateTab("images")}
           />
@@ -364,7 +364,7 @@ export function DashboardView({
                 <span className="text-xl font-bold text-white">
                   {total > 0 ? `${successRate}%` : "—"}
                 </span>
-                <span className="text-[10px] text-slate-400">Success</span>
+                <span className="text-[10px] text-slate-400">{t.successShort}</span>
               </div>
             </div>
 
@@ -391,15 +391,15 @@ export function DashboardView({
           <div className="mt-4 flex flex-wrap gap-4 border-t border-slate-800/80 pt-3 text-[11px] text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              Direct OK: {Math.max(0, successes - fallbacks)}
+              {t.directOk}: {Math.max(0, successes - fallbacks)}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-amber-500" />
-              Fallback Saved: {fallbacks}
+              {t.fallbackSavedShort}: {fallbacks}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-rose-500" />
-              Failed: {failures}
+              {t.failedShort}: {failures}
             </span>
           </div>
         </div>
@@ -429,7 +429,7 @@ export function DashboardView({
                           {item.provider}
                         </span>
                         <span className="text-[11px] text-slate-400">
-                          {item.requests} req · {item.avg_latency_ms}ms
+                          {item.requests} {t.requestsShort} · {item.avg_latency_ms}ms
                         </span>
                       </div>
                       <div className="h-2 overflow-hidden rounded-full bg-slate-800/90">
@@ -454,7 +454,7 @@ export function DashboardView({
                         {mg.model_group}
                       </div>
                       <div className="text-[11px] text-slate-400">
-                        {mg.requests} req · {mg.fallbacks} fallback
+                        {mg.requests} {t.requestsShort} · {mg.fallbacks} {t.fallbacksShort}
                       </div>
                     </div>
                     <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-200">
@@ -596,7 +596,7 @@ export function DashboardView({
                         {w.path}
                       </div>
                     </div>
-                    <span className="ms-2 shrink-0 text-emerald-400">Open →</span>
+                    <span className="ms-2 shrink-0 text-emerald-400">{t.openShort} →</span>
                   </button>
                 ))}
               </div>
@@ -652,7 +652,7 @@ export function DashboardView({
           className="h-52 overflow-y-auto rounded-xl border border-slate-800/90 bg-slate-950/90 p-3 font-mono text-xs leading-relaxed"
         >
           {filteredLogs.length === 0 ? (
-            <span className="text-slate-600">No matching gateway logs yet.</span>
+            <span className="text-slate-600">{t.noMatchingLogs}</span>
           ) : (
             filteredLogs.map((line, i) => {
               const lower = line.toLowerCase();

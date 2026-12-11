@@ -85,6 +85,22 @@ class ChatEngineUnitTests(unittest.TestCase):
         self.assertFalse(override_provider[0].is_fallback)
 
 
+class StudioSettingsPersistenceTests(unittest.TestCase):
+    def test_corrupt_settings_are_reported_and_saves_are_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            settings_path.write_text("{not-json", encoding="utf-8")
+            with self.assertLogs("studio_runtime", level="WARNING") as captured:
+                loaded = studio_api._load_studio_settings(settings_path)
+                saved = studio_api._save_studio_settings(settings_path, {"language": "en"})
+            self.assertEqual(len(captured.records), 2)
+            self.assertEqual(loaded["language"], "ar")
+
+            self.assertEqual(saved["language"], "en")
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["language"], "en")
+            self.assertEqual(list(Path(tmp).glob(".settings.json.*.tmp")), [])
+
+
 class StudioApiTests(unittest.TestCase):
     def setUp(self) -> None:
         if importlib.util.find_spec("fastapi") is None:
@@ -170,10 +186,53 @@ general_settings:
                         settings_path=settings_file,
                         dist_dir=root / "missing-dist",
                     )
-                    with TestClient(app) as client:
+                    with TestClient(app, client=("127.0.0.1", 12345), base_url="http://127.0.0.1") as client:
+                        unauthenticated = client.get("/api/keys")
+                        self.assertEqual(unauthenticated.status_code, 401)
+                        unauthenticated_download = client.get("/api/bridge/extension.zip")
+                        self.assertEqual(unauthenticated_download.status_code, 401)
+                        session = client.get("/api/session")
+                        self.assertEqual(session.status_code, 200)
+                        self.assertIn("httponly", session.headers.get("set-cookie", "").lower())
+                        self.assertIn("samesite=strict", session.headers.get("set-cookie", "").lower())
+                        extension_session = client.get(
+                            "/api/session",
+                            headers={"Origin": "chrome-extension://abcdefabcdefabcdefabcdefabcdefab"},
+                        )
+                        self.assertEqual(extension_session.status_code, 403)
+                        foreign_local_session = client.get(
+                            "/api/session",
+                            headers={"Origin": "http://localhost:3000"},
+                        )
+                        self.assertEqual(foreign_local_session.status_code, 403)
+                        client.headers.update({"X-SmartCore-Studio-Token": session.json()["token"]})
+                        # The HttpOnly cookie also authorizes media requests from the UI.
+                        client.headers.pop("X-SmartCore-Studio-Token")
+                        media_missing = client.get("/api/media/files/images/missing.png")
+                        self.assertEqual(media_missing.status_code, 404)
+                        client.headers.update({"X-SmartCore-Studio-Token": session.json()["token"]})
                         health = client.get("/api/health").json()
                         self.assertTrue(health["ok"])
                         self.assertEqual(health["gateway"]["status"], "stopped")
+
+                        # Studio management APIs must not be reachable from remote peers.
+                        with TestClient(
+                            app,
+                            client=("192.0.2.20", 12345),
+                            base_url="http://127.0.0.1",
+                        ) as remote_client:
+                            denied = remote_client.get("/api/health")
+                            self.assertEqual(denied.status_code, 403)
+
+                        # Reject DNS-rebinding/foreign Host headers even from local peers.
+                        denied_host = client.get("/api/health", headers={"Host": "attacker.example"})
+                        self.assertEqual(denied_host.status_code, 403)
+                        denied_origin = client.post(
+                            "/api/keys/add",
+                            headers={"Origin": "https://attacker.example"},
+                            json={"env_var": "GEMINI_API_KEY", "raw_keys": "attacker-key"},
+                        )
+                        self.assertEqual(denied_origin.status_code, 403)
 
                         # Add multi-keys for Gemini + single key for DeepSeek
                         r1 = client.post(
@@ -202,6 +261,28 @@ general_settings:
                             p for p in promoted["providers"] if p["provider"] == "gemini"
                         )
                         self.assertEqual(gemini_after["keys"][0]["masked"], "g-ke...-two")
+
+                        # Reject non-provider env vars on /api/keys/add
+                        for bad_var in ("PATH", "LITELLM_MASTER_KEY"):
+                            bad_key = client.post(
+                                "/api/keys/add",
+                                json={"env_var": bad_var, "raw_keys": "bad-value"},
+                            )
+                            self.assertEqual(bad_key.status_code, 400)
+
+                        # Studio must not expose its managed gateway on a public interface.
+                        public_gateway = client.post(
+                            "/api/gateway/start", json={"host": "0.0.0.0", "port": 4000}
+                        )
+                        self.assertEqual(public_gateway.status_code, 400)
+                        public_restart = client.post(
+                            "/api/gateway/restart", json={"host": "0.0.0.0", "port": 4000}
+                        )
+                        self.assertEqual(public_restart.status_code, 400)
+                        public_settings = client.put("/api/settings", json={"host": "0.0.0.0"})
+                        self.assertEqual(public_settings.status_code, 400)
+                        bad_lang = client.put("/api/settings", json={"language": "fr"})
+                        self.assertEqual(bad_lang.status_code, 400)
 
                         # Settings & Doctor & Integrations
                         saved_res = client.put(
@@ -262,6 +343,7 @@ general_settings:
                                 headers={"Authorization": f"Bearer {master_val}"},
                                 json={
                                     "model": "smart-core",
+                                    "temperature": None,
                                     "messages": [{"role": "user", "content": "hi"}],
                                 },
                             )
@@ -272,6 +354,7 @@ general_settings:
                             )
         finally:
             server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

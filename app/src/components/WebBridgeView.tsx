@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { BridgeAdapter, BridgeStatusResponse } from "../types";
+import { Panel, PanelHeader } from "./ui";
 
 interface WebBridgeViewProps {
   t: Record<string, string>;
@@ -157,24 +158,22 @@ export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <Radio className="h-5 w-5 text-emerald-400" />
-              <h2 className="text-base font-semibold text-white">{t.bridgeTitle}</h2>
-            </div>
-            <p className="mt-1 text-xs text-slate-400">{t.bridgeSubtitle}</p>
-          </div>
-          <div className="flex flex-wrap gap-2 text-xs">
-            <span className="rounded-full bg-slate-800 px-3 py-1 text-slate-200">
-              Extensions: <strong className="text-emerald-400">{status?.connected_extensions ?? 0}</strong>
-            </span>
-            <span className="rounded-full bg-slate-800 px-3 py-1 text-slate-200">
-              Targets: <strong className="text-cyan-400">{status?.targets.length ?? 0}</strong>
-            </span>
-          </div>
-        </div>
+      <Panel className="space-y-4 p-5 sm:p-6">
+        <PanelHeader
+          icon={Radio}
+          title={t.bridgeTitle}
+          description={t.bridgeSubtitle}
+          actions={
+            <>
+              <span className="rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-[11px] text-slate-300">
+                {t.bridgeExtensionsLabel}: <strong className="text-emerald-300">{status?.connected_extensions ?? 0}</strong>
+              </span>
+              <span className="rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-[11px] text-slate-300">
+                {t.bridgeTargetsLabel}: <strong className="text-cyan-300">{status?.targets.length ?? 0}</strong>
+              </span>
+            </>
+          }
+        />
 
         {error && (
           <div className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
@@ -186,7 +185,7 @@ export function WebBridgeView({ t, onRefreshAll }: WebBridgeViewProps) {
             {savedNotice}
           </div>
         )}
-      </div>
+      </Panel>
 
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Extension Pairing Card */}

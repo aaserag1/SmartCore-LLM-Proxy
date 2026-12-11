@@ -39,6 +39,10 @@ class WorkspaceSandboxUnitTests(unittest.TestCase):
             (ws / "src" / "app.py").write_text("print('hello')\n", encoding="utf-8")
             (ws / ".env").write_text("SECRET=123\n", encoding="utf-8")
             (ws / "private.pem").write_text("KEY", encoding="utf-8")
+            (ws / ".git").mkdir()
+            (ws / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (ws / ".smartcore").mkdir()
+            (ws / ".smartcore" / "bridge_config.json").write_text('{"pairing_token":"scb_x"}', encoding="utf-8")
 
             validated = validate_workspace_root(str(ws))
             self.assertEqual(validated, ws.resolve())
@@ -54,6 +58,12 @@ class WorkspaceSandboxUnitTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 resolve_workspace_path(validated, "private.pem")
+
+            with self.assertRaises(ValueError):
+                resolve_workspace_path(validated, ".git/config")
+
+            with self.assertRaises(ValueError):
+                read_workspace_file(validated, ".smartcore/bridge_config.json")
 
             tree = list_workspace_tree(validated)
             paths = [e["path"] for e in tree["entries"]]
@@ -233,7 +243,9 @@ general_settings:
                         workspace_state_path=root / ".smartcore" / "workspaces.json",
                         dist_dir=root / "missing-dist",
                     )
-                    with TestClient(app) as client:
+                    with TestClient(app, client=("127.0.0.1", 12345), base_url="http://127.0.0.1") as client:
+                        token = client.get("/api/session").json()["token"]
+                        client.headers.update({"X-SmartCore-Studio-Token": token})
                         key_res = client.post(
                             "/api/keys/add",
                             json={"env_var": "GEMINI_API_KEY", "raw_keys": "fake-key"},
@@ -287,6 +299,7 @@ general_settings:
                         self.assertIn("new-line", (ws / "notes.txt").read_text(encoding="utf-8"))
         finally:
             server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

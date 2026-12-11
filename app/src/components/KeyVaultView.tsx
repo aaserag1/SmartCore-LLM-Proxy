@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { DoctorCheck, KeyInventoryResponse, Language, PresetItem } from "../types";
+import { Panel } from "./ui";
 
 interface KeyVaultViewProps {
   t: Record<string, string>;
@@ -37,6 +38,7 @@ export function KeyVaultView({
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
   const [probeResults, setProbeResults] = useState<Record<string, DoctorCheck>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const handleCopyMaster = async () => {
     const val = inventory?.master_key.value;
@@ -48,9 +50,12 @@ export function KeyVaultView({
 
   const handleRotateMaster = async () => {
     setBusyKey("master");
+    setError(null);
     try {
       await api.rotateMasterKey();
       onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to rotate master key.");
     } finally {
       setBusyKey(null);
     }
@@ -60,10 +65,13 @@ export function KeyVaultView({
     const raw = (draftInputs[envVar] ?? "").trim();
     if (!raw) return;
     setBusyKey(envVar);
+    setError(null);
     try {
       await api.addKeys(envVar, raw);
       setDraftInputs((prev) => ({ ...prev, [envVar]: "" }));
       onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to add API key.");
     } finally {
       setBusyKey(null);
     }
@@ -72,9 +80,51 @@ export function KeyVaultView({
   const handleProbe = async (provider: string, envVar: string, index: number) => {
     const id = `${envVar}:${index}`;
     setBusyKey(id);
+    setError(null);
     try {
       const result = await api.probeKey(provider, envVar, index);
       setProbeResults((prev) => ({ ...prev, [id]: result }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to probe API key.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePromoteKey = async (envVar: string, index: number) => {
+    setBusyKey(`${envVar}:promote:${index}`);
+    setError(null);
+    try {
+      await api.promoteKey(envVar, index);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to promote key.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRemoveKey = async (envVar: string, index: number) => {
+    setBusyKey(`${envVar}:remove:${index}`);
+    setError(null);
+    try {
+      await api.removeKey(envVar, index);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove key.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleApplyPreset = async (presetName: string) => {
+    setBusyKey(`preset:${presetName}`);
+    setError(null);
+    try {
+      await api.applyPreset(presetName);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to apply preset.");
     } finally {
       setBusyKey(null);
     }
@@ -82,7 +132,12 @@ export function KeyVaultView({
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+      {error && (
+        <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
+      <Panel className="p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -121,7 +176,7 @@ export function KeyVaultView({
             </button>
           </div>
         </div>
-      </div>
+      </Panel>
 
       <div className="grid gap-4 md:grid-cols-2">
         {(inventory?.providers ?? []).map((provider) => (
@@ -186,10 +241,7 @@ export function KeyVaultView({
                             </button>
                             {slot.index > 1 && (
                               <button
-                                onClick={async () => {
-                                  await api.promoteKey(provider.env_var, slot.index);
-                                  onRefresh();
-                                }}
+                                onClick={() => void handlePromoteKey(provider.env_var, slot.index)}
                                 title={t.promoteKey}
                                 className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
                               >
@@ -197,10 +249,7 @@ export function KeyVaultView({
                               </button>
                             )}
                             <button
-                              onClick={async () => {
-                                await api.removeKey(provider.env_var, slot.index);
-                                onRefresh();
-                              }}
+                              onClick={() => void handleRemoveKey(provider.env_var, slot.index)}
                               title={t.removeKey}
                               className="rounded-lg border border-slate-700 p-1 text-rose-400 hover:bg-rose-500/10"
                             >
@@ -254,7 +303,7 @@ export function KeyVaultView({
         ))}
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+      <Panel className="p-5 sm:p-6">
         <div className="mb-4 flex items-center gap-2">
           <Layers className="h-5 w-5 text-emerald-400" />
           <h2 className="text-base font-semibold text-white">{t.routingPresets}</h2>
@@ -295,11 +344,8 @@ export function KeyVaultView({
                   </div>
                 </div>
                 <button
-                  onClick={async () => {
-                    await api.applyPreset(preset.name);
-                    onRefresh();
-                  }}
-                  disabled={isActive}
+                  onClick={() => void handleApplyPreset(preset.name)}
+                  disabled={isActive || busyKey === `preset:${preset.name}`}
                   className="mt-4 w-full rounded-xl border border-slate-700 bg-slate-900 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                 >
                   {isActive ? t.activePreset : t.applyPreset}
@@ -308,7 +354,7 @@ export function KeyVaultView({
             );
           })}
         </div>
-      </div>
+      </Panel>
     </div>
   );
 }

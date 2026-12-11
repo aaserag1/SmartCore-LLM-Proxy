@@ -12,7 +12,9 @@ let ws = null;
 let wsConnected = false;
 let wsError = "";
 let reconnectTimer = null;
+let wsAuthRejected = false;
 let pingTimer = null;
+let wsOutbox = [];
 
 const KNOWN_SITE_HOSTS = [
   { id: "deepseek", pattern: "chat.deepseek.com" },
@@ -88,6 +90,7 @@ async function connectWebSocket() {
   const settings = await getSettings();
   const token = (settings.pairingToken || "").trim();
   const base = (settings.studioUrl || "http://127.0.0.1:4010").replace(/\/$/, "");
+  wsAuthRejected = false;
 
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -127,6 +130,14 @@ async function connectWebSocket() {
     wsError = "";
     broadcastBridgeState();
     await sendTabSnapshot();
+    if (wsOutbox.length > 0) {
+      const pending = wsOutbox.splice(0, wsOutbox.length);
+      for (const payload of pending) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
+      }
+    }
     pingTimer = setInterval(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "ping" }));
@@ -143,11 +154,21 @@ async function connectWebSocket() {
     }
     if (msg.type === "prompt_request") {
       await forwardPromptToTab(msg);
+    } else if (msg.type === "set_tab_enabled") {
+      // Studio paused/resumed a tab: persist it so later snapshots agree.
+      const settings = await getSettings();
+      const attached = { ...(settings.attachedTabs || {}) };
+      const key = String(msg.tab_id);
+      if (attached[key]) {
+        attached[key] = { ...attached[key], enabled: msg.enabled !== false };
+        await chrome.storage.local.set({ attachedTabs: attached });
+      }
     }
   };
 
   ws.onclose = (ev) => {
     wsConnected = false;
+    wsAuthRejected = ev.code === 4401;
     if (ev.code === 4401) {
       wsError = "Invalid pairing token (HTTP 4401). Copy token from SmartCore Studio.";
     } else if (!wsError) {
@@ -268,18 +289,38 @@ function registerContextMenus() {
   });
 }
 
+// MV3 service workers are suspended after ~30s idle and lose their setTimeout
+// retries, so (re)connect on every worker start and keep a chrome.alarms
+// heartbeat that survives suspension and wakes the worker to retry.
+const RECONNECT_ALARM = "smartcore-bridge-reconnect";
+
+function ensureBridgeConnection() {
+  if (wsAuthRejected) return; // wait for the user to fix the token (reconnect_bridge)
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  void connectWebSocket();
+}
+
+if (chrome.alarms) {
+  chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === RECONNECT_ALARM) ensureBridgeConnection();
+  });
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   if (chrome.sidePanel?.setPanelBehavior) {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
   registerContextMenus();
-  await connectWebSocket();
+  ensureBridgeConnection();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
-  void connectWebSocket();
+  ensureBridgeConnection();
 });
+
+ensureBridgeConnection();
 
 if (chrome.contextMenus?.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -407,6 +448,7 @@ chrome.runtime.onConnect.addListener((port) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (
     message.type === "prompt_delta" ||
+    message.type === "prompt_progress" ||
     message.type === "prompt_replace" ||
     message.type === "prompt_done" ||
     message.type === "prompt_needs_human" ||
@@ -415,11 +457,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(message));
     } else {
-      void connectWebSocket().then(() => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(message));
-        }
-      });
+      if (wsOutbox.length < 100) {
+        wsOutbox.push(message);
+      }
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        void connectWebSocket();
+      }
     }
     return false;
   }

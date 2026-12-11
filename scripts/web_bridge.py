@@ -417,7 +417,19 @@ class BridgeConfigStore:
 
         try:
             loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError:
+            # Transient read failure (e.g. file briefly locked on Windows): never
+            # overwrite the user's pairing token, adapters and webhook on it.
+            return default_cfg
+        except json.JSONDecodeError:
+            # Genuinely corrupt: keep a copy for recovery before resetting.
+            backup = self.config_path.with_suffix(
+                f".corrupt-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}.json"
+            )
+            try:
+                os.replace(self.config_path, backup)
+            except OSError:
+                return default_cfg
             self._save_raw(default_cfg)
             return default_cfg
 
@@ -435,10 +447,19 @@ class BridgeConfigStore:
 
     def _save_raw(self, payload: dict[str, Any]) -> None:
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+        # Atomic replace so a crash mid-write cannot leave a truncated config
+        # (which load() would otherwise treat as corrupt).
+        tmp_path = self.config_path.with_name(
+            f".{self.config_path.name}.{uuid.uuid4().hex[:8]}.tmp"
         )
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.config_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         current = self.load()
@@ -670,18 +691,36 @@ class WebBridgeManager:
                     self._tabs[tab.target_id] = tab
             return
 
-        if msg_type in ("prompt_delta", "prompt_replace", "prompt_done", "prompt_needs_human", "prompt_error"):
+        if msg_type in (
+            "prompt_delta",
+            "prompt_progress",
+            "prompt_replace",
+            "prompt_done",
+            "prompt_needs_human",
+            "prompt_error",
+        ):
             request_id = str(payload.get("request_id") or "").strip()
             queue = self._pending.get(request_id)
             if queue is not None:
                 queue.put_nowait(payload)
 
-    def toggle_tab(self, target_id: str, enabled: bool) -> dict[str, Any]:
+    async def toggle_tab(self, target_id: str, enabled: bool) -> dict[str, Any]:
         tab = self._tabs.get(target_id)
         if tab is None:
             raise ValueError(f"Bridge tab {target_id!r} is not connected.")
         tab.enabled = bool(enabled)
         tab.updated_at = datetime.now(timezone.utc).isoformat()
+        # The extension's storage is the source of truth: every register_tabs
+        # snapshot rebuilds tabs from it, so persist the toggle there too or
+        # the next snapshot silently re-enables a paused tab.
+        ws = self._connections.get(tab.conn_id)
+        if ws is not None:
+            try:
+                await ws.send_json(
+                    {"type": "set_tab_enabled", "tab_id": tab.tab_id, "enabled": tab.enabled}
+                )
+            except Exception:
+                pass
         return tab.to_dict()
 
     def list_targets(self) -> list[dict[str, Any]]:
@@ -924,6 +963,11 @@ class WebBridgeManager:
                         step_timeout = min(remaining, 32.0 if not accumulated else 45.0)
                         msg = await asyncio.wait_for(queue.get(), timeout=step_timeout)
                         mtype = str(msg.get("type", ""))
+                        if mtype == "prompt_progress":
+                            # Site is still generating (stop button visible): the
+                            # next wait_for restarts its step timeout.
+                            deadline = max(deadline, time.monotonic() + 30.0)
+                            continue
                         if mtype == "prompt_delta":
                             piece = str(msg.get("content") or "")
                             if piece:

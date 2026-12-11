@@ -89,6 +89,7 @@ class BrowserSecurityAndPlaywrightTests(unittest.TestCase):
                 asyncio.run(_exercise(Path(tmp)))
         finally:
             server.shutdown()
+            server.server_close()
 
 
 class MediaStudioTests(unittest.TestCase):
@@ -206,6 +207,49 @@ class MediaStudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(_run(Path(tmp)))
 
+    def test_video_polling_error_marks_asset_failed(self) -> None:
+        if importlib.util.find_spec("httpx") is None:
+            self.skipTest("httpx is not installed in the validation-only environment")
+
+        import httpx
+
+        def failing_transport(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "predictLongRunning" in url:
+                return httpx.Response(200, json={"name": "models/veo-3.1-generate-preview/operations/op-fail"})
+            raise httpx.ConnectError("transient network drop", request=request)
+
+        async def _run(tmp_path: Path) -> None:
+            store = MediaStore(tmp_path / "media.db")
+            media_root = tmp_path / "media"
+            env = {"GEMINI_API_KEY": "fake-gemini-key"}
+            orig_async_client = httpx.AsyncClient
+            transport = httpx.MockTransport(failing_transport)
+
+            def _patched_client(*args, **kwargs):
+                kwargs["transport"] = transport
+                return orig_async_client(*args, **kwargs)
+
+            with patch("httpx.AsyncClient", side_effect=_patched_client):
+                with patch("asyncio.sleep", return_value=None):
+                    tasks: set[asyncio.Task] = set()
+                    vid = await start_video_job(
+                        store=store,
+                        media_root=media_root,
+                        environ=env,
+                        prompt="Failing job",
+                        provider="gemini",
+                        background_tasks=tasks,
+                    )
+                    await asyncio.gather(*tasks)
+                    failed = store.get_asset(vid["id"])
+                    assert failed is not None
+                    self.assertEqual(failed["status"], "failed")
+                    self.assertIn("ConnectError", failed["error"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(_run(Path(tmp)))
+
     def test_studio_api_media_file_serving_and_capabilities(self) -> None:
         if importlib.util.find_spec("fastapi") is None:
             self.skipTest("FastAPI is not installed in the validation-only environment")
@@ -236,7 +280,9 @@ class MediaStudioTests(unittest.TestCase):
                 settings_path=root / ".smartcore" / "settings.json",
                 dist_dir=root / "missing-dist",
             )
-            with TestClient(app) as client:
+            with TestClient(app, client=("127.0.0.1", 12345), base_url="http://127.0.0.1") as client:
+                token = client.get("/api/session").json()["token"]
+                client.headers.update({"X-SmartCore-Studio-Token": token})
                 caps = client.get("/api/capabilities").json()
                 self.assertGreaterEqual(caps["phase"], 2)
                 self.assertTrue(all(m["status"] == "ready" for m in caps["modules"]))

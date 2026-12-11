@@ -35,8 +35,9 @@ litellm_uuid.txt
 *.sqlite
 *.sqlite3
 
-# IDEs and operating systems
+# IDEs, local AI context, and operating systems
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+MINDGATE_CONTEXT.md

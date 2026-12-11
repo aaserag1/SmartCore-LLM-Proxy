@@ -327,7 +327,7 @@ export interface WorkspaceAction {
   reason: string;
   preview: string;
   risk_level?: "normal" | "high" | string;
-  status: "pending" | "executed" | "rejected" | "failed";
+  status: "pending" | "running" | "executed" | "rejected" | "failed";
   output: string;
   error: string;
   screenshot_url?: string;

@@ -535,7 +535,9 @@ async def stream_chat_completion(
                         if isinstance(chunk.get("error"), dict):
                             err_msg = str(chunk["error"].get("message") or chunk["error"])
                             errors.append(f"{attempt['key_label']}: {err_msg}")
-                            full_text.clear()
+                            if full_text:
+                                full_text.clear()
+                                yield {"type": "replace", "content": ""}
                             break
 
                         if isinstance(chunk.get("model"), str) and chunk["model"]:

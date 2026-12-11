@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from typing import Any, Mapping
+from urllib.parse import urljoin, urlparse
 import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -81,6 +82,22 @@ class MediaStore:
             with conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript(_MEDIA_SCHEMA_SQL)
+
+    def fail_interrupted_jobs(self) -> int:
+        """Mark jobs left queued/running by a previous Studio process as failed.
+
+        Their polling tasks died with that process (and fal status URLs are not
+        persisted, so they cannot be resumed); without this the UI polls forever.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as conn:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE media_assets SET status = 'failed', error = ?, updated_at = ? "
+                    "WHERE status IN ('queued', 'running')",
+                    ("Interrupted: SmartCore Studio closed before the job finished.", now),
+                )
+                return cur.rowcount
 
     def _format_row(self, row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
@@ -411,6 +428,23 @@ async def generate_image(
     raise RuntimeError("Image generation failed: " + " | ".join(errors[:3]))
 
 
+async def _download_google_video(client: Any, raw_url: str, api_key: str) -> bytes:
+    current_url = raw_url
+    for _ in range(5):
+        host = (urlparse(current_url).hostname or "").lower()
+        headers = {"x-goog-api-key": api_key} if host.endswith("googleapis.com") else {}
+        resp = await client.get(current_url, headers=headers, follow_redirects=False)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("location")
+            if not location:
+                break
+            current_url = urljoin(current_url, location)
+            continue
+        resp.raise_for_status()
+        return bytes(resp.content)
+    raise RuntimeError("Too many redirects while downloading generated video.")
+
+
 async def _poll_gemini_video_operation(
     *,
     client: Any,
@@ -422,47 +456,47 @@ async def _poll_gemini_video_operation(
 ) -> None:
     base = "https://generativelanguage.googleapis.com/v1beta"
     op_url = operation_name if operation_name.startswith("http") else f"{base}/{operation_name.lstrip('/')}"
-    for _ in range(90):
-        await asyncio.sleep(4)
-        resp = await client.get(op_url, headers={"x-goog-api-key": api_key})
-        if resp.status_code >= 400:
-            store.update_asset(asset_id, status="failed", error=f"Polling HTTP {resp.status_code}")
-            return
-        payload = resp.json()
-        if payload.get("error"):
-            err_msg = str((payload["error"] or {}).get("message") or payload["error"])
-            store.update_asset(asset_id, status="failed", error=err_msg)
-            return
-        if not payload.get("done"):
-            continue
+    try:
+        for _ in range(90):
+            await asyncio.sleep(4)
+            resp = await client.get(op_url, headers={"x-goog-api-key": api_key})
+            if resp.status_code >= 400:
+                store.update_asset(asset_id, status="failed", error=f"Polling HTTP {resp.status_code}")
+                return
+            payload = resp.json()
+            if payload.get("error"):
+                err_msg = str((payload["error"] or {}).get("message") or payload["error"])
+                store.update_asset(asset_id, status="failed", error=err_msg)
+                return
+            if not payload.get("done"):
+                continue
 
-        result = payload.get("response") or {}
-        gen_resp = result.get("generateVideoResponse") or result
-        samples = gen_resp.get("generatedSamples") or result.get("videos") or []
-        if not samples:
-            store.update_asset(asset_id, status="failed", error="Operation finished with no video sample.")
+            result = payload.get("response") or {}
+            gen_resp = result.get("generateVideoResponse") or result
+            samples = gen_resp.get("generatedSamples") or result.get("videos") or []
+            if not samples:
+                store.update_asset(asset_id, status="failed", error="Operation finished with no video sample.")
+                return
+            sample = samples[0]
+            video_obj = sample.get("video") if isinstance(sample.get("video"), dict) else sample
+            fname = f"vid_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.mp4"
+            if isinstance(video_obj, dict) and video_obj.get("bytesBase64Encoded"):
+                (videos_dir / fname).write_bytes(base64.b64decode(video_obj["bytesBase64Encoded"]))
+                store.update_asset(asset_id, status="completed", file_name=fname, mime_type="video/mp4")
+                return
+            if isinstance(video_obj, dict) and video_obj.get("uri"):
+                video_bytes = await _download_google_video(client, str(video_obj["uri"]), api_key)
+                (videos_dir / fname).write_bytes(video_bytes)
+                store.update_asset(asset_id, status="completed", file_name=fname, mime_type="video/mp4")
+                return
+            store.update_asset(asset_id, status="failed", error="Unsupported video payload format.")
             return
-        sample = samples[0]
-        video_obj = sample.get("video") if isinstance(sample.get("video"), dict) else sample
-        fname = f"vid_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.mp4"
-        if isinstance(video_obj, dict) and video_obj.get("bytesBase64Encoded"):
-            (videos_dir / fname).write_bytes(base64.b64decode(video_obj["bytesBase64Encoded"]))
-            store.update_asset(asset_id, status="completed", file_name=fname, mime_type="video/mp4")
-            return
-        if isinstance(video_obj, dict) and video_obj.get("uri"):
-            dl = await client.get(
-                video_obj["uri"],
-                headers={"x-goog-api-key": api_key},
-                follow_redirects=True,
-            )
-            dl.raise_for_status()
-            (videos_dir / fname).write_bytes(dl.content)
-            store.update_asset(asset_id, status="completed", file_name=fname, mime_type="video/mp4")
-            return
-        store.update_asset(asset_id, status="failed", error="Unsupported video payload format.")
-        return
 
-    store.update_asset(asset_id, status="failed", error="Timed out waiting for video operation.")
+        store.update_asset(asset_id, status="failed", error="Timed out waiting for video operation.")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        store.update_asset(asset_id, status="failed", error=f"{type(exc).__name__}: {exc}")
 
 
 async def _poll_fal_video_job(
@@ -476,31 +510,36 @@ async def _poll_fal_video_job(
     api_key: str,
 ) -> None:
     headers = {"Authorization": f"Key {api_key}"}
-    for _ in range(90):
-        await asyncio.sleep(4)
-        st = await client.get(status_url, headers=headers)
-        if st.status_code >= 400:
-            store.update_asset(asset_id, status="failed", error=f"Polling HTTP {st.status_code}")
+    try:
+        for _ in range(90):
+            await asyncio.sleep(4)
+            st = await client.get(status_url, headers=headers)
+            if st.status_code >= 400:
+                store.update_asset(asset_id, status="failed", error=f"Polling HTTP {st.status_code}")
+                return
+            state = str(st.json().get("status", "")).upper()
+            if state in ("IN_QUEUE", "IN_PROGRESS", "PENDING"):
+                continue
+            if state != "COMPLETED":
+                store.update_asset(asset_id, status="failed", error=f"fal.ai job ended with {state}")
+                return
+            res = await client.get(response_url, headers=headers)
+            res.raise_for_status()
+            video = res.json().get("video") or {}
+            if video.get("url"):
+                dl = await client.get(video["url"], follow_redirects=True)
+                dl.raise_for_status()
+                fname = f"vid_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.mp4"
+                (videos_dir / fname).write_bytes(dl.content)
+                store.update_asset(asset_id, status="completed", file_name=fname, mime_type="video/mp4")
+                return
+            store.update_asset(asset_id, status="failed", error="fal.ai response contained no video URL.")
             return
-        state = str(st.json().get("status", "")).upper()
-        if state in ("IN_QUEUE", "IN_PROGRESS", "PENDING"):
-            continue
-        if state != "COMPLETED":
-            store.update_asset(asset_id, status="failed", error=f"fal.ai job ended with {state}")
-            return
-        res = await client.get(response_url, headers=headers)
-        res.raise_for_status()
-        video = res.json().get("video") or {}
-        if video.get("url"):
-            dl = await client.get(video["url"], follow_redirects=True)
-            dl.raise_for_status()
-            fname = f"vid_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.mp4"
-            (videos_dir / fname).write_bytes(dl.content)
-            store.update_asset(asset_id, status="completed", file_name=fname, mime_type="video/mp4")
-            return
-        store.update_asset(asset_id, status="failed", error="fal.ai response contained no video URL.")
-        return
-    store.update_asset(asset_id, status="failed", error="Timed out waiting for fal.ai video.")
+        store.update_asset(asset_id, status="failed", error="Timed out waiting for fal.ai video.")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        store.update_asset(asset_id, status="failed", error=f"{type(exc).__name__}: {exc}")
 
 
 async def start_video_job(

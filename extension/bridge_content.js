@@ -182,10 +182,18 @@
     const startedAt = Date.now();
     const firstByteMaxMs = 28000;
     const maxWaitMs = 120000;
+    let lastProgressAt = 0;
 
     const timer = setInterval(() => {
       const elapsed = Date.now() - startedAt;
-      if (!emitted && elapsed > firstByteMaxMs) {
+      const generating = Boolean(queryFirstVisible(adapter?.stop_selectors || []));
+      if (generating && Date.now() - lastProgressAt > 8000) {
+        // Keepalive: tells Studio the site is still thinking so its
+        // first-byte / inter-delta timeouts do not fire prematurely.
+        lastProgressAt = Date.now();
+        send({ type: "prompt_progress" });
+      }
+      if (!emitted && !generating && elapsed > firstByteMaxMs) {
         clearInterval(timer);
         send({
           type: "prompt_error",
@@ -223,7 +231,6 @@
         latest = responses[responses.length - 1];
       }
 
-      const generating = Boolean(queryFirstVisible(adapter?.stop_selectors || []));
       if (latest && latest !== emitted) {
         stableTicks = 0;
         if (!emitted || latest.startsWith(emitted)) {

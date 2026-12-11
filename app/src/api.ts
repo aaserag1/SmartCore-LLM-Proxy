@@ -44,14 +44,48 @@ export function getApiBase(): string {
   return "";
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${getApiBase()}${path}`, {
+let studioTokenPromise: Promise<string> | null = null;
+
+async function getStudioToken(forceRefresh = false): Promise<string> {
+  if (forceRefresh) {
+    studioTokenPromise = null;
+  }
+  if (!studioTokenPromise) {
+    studioTokenPromise = fetch(`${getApiBase()}/api/session`, { cache: "no-store" })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Studio session bootstrap failed (HTTP ${res.status})`);
+        const data = (await res.json()) as { token?: string };
+        if (!data.token) throw new Error("Studio session token was not returned.");
+        return data.token;
+      })
+      .catch((error) => {
+        studioTokenPromise = null;
+        throw error;
+      });
+  }
+  return studioTokenPromise!;
+}
+
+async function fetchWithStudioAuth(path: string, init?: RequestInit): Promise<Response> {
+  let studioToken = await getStudioToken();
+  const buildInit = (token: string): RequestInit => ({
     ...init,
     headers: {
       "Content-Type": "application/json",
+      "X-SmartCore-Studio-Token": token,
       ...(init?.headers ?? {}),
     },
   });
+  let res = await fetch(`${getApiBase()}${path}`, buildInit(studioToken));
+  if (res.status === 401 && !init?.signal?.aborted) {
+    studioToken = await getStudioToken(true);
+    res = await fetch(`${getApiBase()}${path}`, buildInit(studioToken));
+  }
+  return res;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetchWithStudioAuth(path, init);
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(body.detail || `HTTP ${res.status}`);
@@ -158,9 +192,8 @@ export const api = {
     onEvent: (ev: Record<string, unknown>) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    const res = await fetch(`${getApiBase()}/api/chats/${chatId}/messages`, {
+    const res = await fetchWithStudioAuth(`/api/chats/${chatId}/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, stream: true }),
       signal,
     });
@@ -297,9 +330,8 @@ export const api = {
     },
     onEvent: (ev: Record<string, unknown>) => void
   ): Promise<void> => {
-    const res = await fetch(`${getApiBase()}/api/bridge/companion`, {
+    const res = await fetchWithStudioAuth("/api/bridge/companion", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, stream: true }),
     });
     if (!res.ok || !res.body) {

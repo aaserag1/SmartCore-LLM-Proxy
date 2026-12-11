@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Copy, Plug, Stethoscope } from "lucide-react";
 import { api } from "../api";
 import type { DoctorResponse, IntegrationsResponse } from "../types";
+import { Panel, PanelHeader } from "./ui";
 
 interface IntegrationsViewProps {
   t: Record<string, string>;
@@ -30,29 +31,31 @@ export function IntegrationsView({ t, integrations }: IntegrationsViewProps) {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Stethoscope className="h-5 w-5 text-emerald-400" />
-            <h2 className="text-base font-semibold text-white">{t.doctorTitle}</h2>
-          </div>
-          <div className="flex gap-2">
-            <button
-              onClick={() => void runCheck(true)}
-              disabled={runningDoctor}
-              className="rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-            >
-              {t.runOfflineDoctor}
-            </button>
-            <button
-              onClick={() => void runCheck(false)}
-              disabled={runningDoctor}
-              className="rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-            >
-              {t.runLiveDoctor}
-            </button>
-          </div>
-        </div>
+      <Panel className="space-y-4 p-5 sm:p-6">
+        <PanelHeader
+          icon={Stethoscope}
+          title={t.doctorTitle}
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => void runCheck(true)}
+                disabled={runningDoctor}
+                className="min-h-9 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] disabled:opacity-50"
+              >
+                {t.runOfflineDoctor}
+              </button>
+              <button
+                type="button"
+                onClick={() => void runCheck(false)}
+                disabled={runningDoctor}
+                className="min-h-9 rounded-xl bg-gradient-to-r from-emerald-400 to-teal-300 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
+              >
+                {t.runLiveDoctor}
+              </button>
+            </>
+          }
+        />
 
         {doctor && (
           <div className="space-y-2">
@@ -80,13 +83,10 @@ export function IntegrationsView({ t, integrations }: IntegrationsViewProps) {
             ))}
           </div>
         )}
-      </div>
+      </Panel>
 
       <div className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Plug className="h-5 w-5 text-cyan-400" />
-          <h2 className="text-base font-semibold text-white">{t.integrationsTitle}</h2>
-        </div>
+        <PanelHeader icon={Plug} tone="cyan" title={t.integrationsTitle} />
 
         <div className="grid gap-4 md:grid-cols-2">
           {(integrations?.clients ?? []).map((client) => {

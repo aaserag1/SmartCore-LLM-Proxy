@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { api, getApiBase } from "../api";
 import type { BrowserState, BrowserTaskResult } from "../types";
+import { Panel, PanelHeader } from "./ui";
 
 interface BrowserViewProps {
   t: Record<string, string>;
@@ -51,49 +52,44 @@ export function BrowserView({ t, models }: BrowserViewProps) {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Globe className="h-5 w-5 text-cyan-400" />
-            <h2 className="text-base font-semibold text-white">{t.browserTitle}</h2>
-            {state?.active && (
-              <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300">
-                {state.engine || "chromium"}
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => setHeadless((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-            >
-              {headless ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5 text-emerald-400" />}
-              {headless ? t.browserHeadless : t.browserVisible}
-            </button>
-            <button
-              onClick={() => void runAction(async () => setState(await api.browserScreenshot()))}
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-            >
-              <Camera className="h-3.5 w-3.5" />
-              {t.browserScreenshot}
-            </button>
-            <button
-              onClick={() =>
-                void runAction(async () => {
-                  setState(await api.browserClose());
-                  setTaskResult(null);
-                })
-              }
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/15 px-3 py-1.5 text-xs text-rose-300 ring-1 ring-rose-500/30 hover:bg-rose-500/25 disabled:opacity-50"
-            >
-              <PowerOff className="h-3.5 w-3.5" />
-              {t.browserClose}
-            </button>
-          </div>
-        </div>
+      <Panel className="space-y-4 p-5 sm:p-6">
+        <PanelHeader
+          icon={Globe}
+          tone="cyan"
+          title={t.browserTitle}
+          description={t.browserSubtitle}
+          badge={state?.active ? <span className="rounded-full border border-emerald-300/15 bg-emerald-300/[0.08] px-2.5 py-1 text-[10px] font-medium text-emerald-200">{state.engine || "chromium"}</span> : undefined}
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => setHeadless((v) => !v)}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-xs text-slate-200 transition hover:bg-white/[0.07]"
+              >
+                {headless ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5 text-emerald-400" />}
+                {headless ? t.browserHeadless : t.browserVisible}
+              </button>
+              <button
+                type="button"
+                onClick={() => void runAction(async () => setState(await api.browserScreenshot()))}
+                disabled={busy}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-xs text-slate-200 transition hover:bg-white/[0.07] disabled:opacity-50"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                {t.browserScreenshot}
+              </button>
+              <button
+                type="button"
+                onClick={() => void runAction(async () => { setState(await api.browserClose()); setTaskResult(null); })}
+                disabled={busy}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-rose-300/15 bg-rose-300/[0.07] px-3 py-2 text-xs text-rose-200 transition hover:bg-rose-300/[0.12] disabled:opacity-50"
+              >
+                <PowerOff className="h-3.5 w-3.5" />
+                {t.browserClose}
+              </button>
+            </>
+          }
+        />
 
         <div className="flex flex-wrap gap-2">
           <input
@@ -211,11 +207,11 @@ export function BrowserView({ t, models }: BrowserViewProps) {
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          <div role="alert" className="rounded-xl border border-rose-400/20 bg-rose-400/[0.07] px-3 py-2 text-xs text-rose-200">
             {error}
           </div>
         )}
-      </div>
+      </Panel>
 
       {taskResult && (
         <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-5 space-y-3">

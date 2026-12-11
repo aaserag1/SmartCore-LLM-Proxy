@@ -93,6 +93,18 @@ class ComputerUseUnitTests(unittest.TestCase):
             rejected = mgr.reject_action(risky["id"])
             self.assertEqual(rejected["status"], "rejected")
 
+            app_with_args = mgr.propose_action(
+                conversation_id="conv1",
+                tool_name="open_app",
+                args={
+                    "app": "powershell",
+                    "args": ["-Command", "Remove-Item -Recurse C:\\tmp\\demo"],
+                },
+                reason="Open app with args",
+            )
+            self.assertIn("args=-Command Remove-Item -Recurse", app_with_args["preview"])
+            self.assertEqual(app_with_args["risk_level"], "high")
+
             # Use injected executor for pointer control so test never jolts real mouse cursor
             mouse_act = mgr.propose_action(
                 conversation_id="conv1",
@@ -217,7 +229,9 @@ general_settings:
                         computer_state_path=root / ".smartcore" / "computer_actions.json",
                         dist_dir=root / "missing-dist",
                     )
-                    with TestClient(app) as client:
+                    with TestClient(app, client=("127.0.0.1", 12345), base_url="http://127.0.0.1") as client:
+                        token = client.get("/api/session").json()["token"]
+                        client.headers.update({"X-SmartCore-Studio-Token": token})
                         client.post(
                             "/api/keys/add",
                             json={"env_var": "GEMINI_API_KEY", "raw_keys": "fake-key"},
@@ -274,6 +288,7 @@ general_settings:
                         self.assertIn("42", term_res.json()["output"])
         finally:
             server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

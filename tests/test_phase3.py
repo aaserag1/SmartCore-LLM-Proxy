@@ -249,6 +249,7 @@ class PlaywrightPersistentWebChatTests(unittest.TestCase):
                 asyncio.run(_exercise(Path(tmp)))
         finally:
             server.shutdown()
+            server.server_close()
 
 
 class StudioApiWebBridgeTests(unittest.TestCase):
@@ -308,7 +309,9 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                     dist_dir=root / "missing-dist",
                 )
 
-                with TestClient(app) as client:
+                with TestClient(app, client=("127.0.0.1", 12345), base_url="http://127.0.0.1") as client:
+                    token_value = client.get("/api/session").json()["token"]
+                    client.headers.update({"X-SmartCore-Studio-Token": token_value})
                     caps = client.get("/api/capabilities").json()
                     self.assertGreaterEqual(caps["phase"], 3)
                     self.assertTrue(any(m["id"] == "web_bridge" and m["status"] == "ready" for m in caps["modules"]))
@@ -335,6 +338,16 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                         json={"prompt": "hi"},
                     )
                     self.assertEqual(bad_comp.status_code, 401)
+                    # Unrelated local origin without token must also be rejected
+                    local_comp = client.post(
+                        "/api/bridge/companion",
+                        headers={
+                            "Origin": "http://localhost:3000",
+                            "X-SmartCore-Studio-Token": "",
+                        },
+                        json={"prompt": "hi"},
+                    )
+                    self.assertEqual(local_comp.status_code, 403)
 
                     # Connect mock Chrome Extension WebSocket with valid pairing token
                     with client.websocket_connect(f"/api/bridge/ws?token={token}") as ws:
@@ -511,6 +524,7 @@ class StudioApiWebBridgeTests(unittest.TestCase):
                         ws.close()
         finally:
             wh_server.shutdown()
+            wh_server.server_close()
 
 
 if __name__ == "__main__":
