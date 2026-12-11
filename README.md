@@ -1,84 +1,81 @@
 # SmartCore Studio — Workspace Agent
 
+### Turn any web chat model into a local agent that works on your machine
+
 > اقرأ [الدليل العربي](READMEar.md).
 
-A local, OpenAI-compatible LLM gateway with a bilingual control plane. The gateway routes requests through [LiteLLM](https://docs.litellm.ai/), balances traffic across multi-key pools, retries transient failures, and falls back between providers (by default Gemini → DeepSeek) without changing your application's API integration. On top of the gateway, **SmartCore Studio** adds a dashboard, a key vault, multi-model chat, and a **Workspace Agent** that can explore a local folder and propose file edits and commands — every write or OS action waits for explicit human approval before it runs.
+**The headline idea:** you already have powerful chat models open in your browser — Gemini, ChatGPT, Claude, DeepSeek. On their own they are trapped in the tab: the most you can do is upload a file, wait for an answer, and copy-paste it back yourself. **SmartCore Studio breaks that wall.** A browser extension connects the chat tab you are already signed in to, over a local WebSocket, to a harness running on your own device — and the plain chat model becomes a **workspace agent**: it sees your project folder, reads and searches your files, proposes edits, and runs actions on your machine, with every write or command waiting for your explicit approval first.
 
-Everything runs on your own machine and binds to loopback (`127.0.0.1`) by default. Provider keys stay in your local `.env`; nothing is sent anywhere except to the providers you configure.
+No API key needed for the bridged model — it uses the web session you already have open.
 
-## Features
+## Before / After
 
-**Gateway**
-- One OpenAI-compatible endpoint (`http://127.0.0.1:4000/v1`) for SDKs, scripts, and tools such as Cline, Roo Code, Continue.dev, and Open WebUI.
-- Model groups with automatic fallback: `smart-core` (Gemini 2.5 Flash → DeepSeek Chat) for fast everyday work, `smart-reasoning` (Gemini 2.5 Pro → DeepSeek Reasoner) for deeper analysis.
-- Retries, request timeouts, cooldowns, and context-window fallbacks, configured in `config.yaml`.
-- Multi-key load balancing: set `GEMINI_API_KEYS=key1,key2` (or `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`) and deployments are expanded into a balanced pool — secrets stay as `os.environ/...` references, never raw values in YAML.
-- Built-in routing presets: `default`, `free-tier` (adds Groq + OpenRouter free models to the fallback chain), and `coding` (adds a fast Groq model for coding agents).
-- Master-key authentication (`LITELLM_MASTER_KEY`), localhost-only defaults, one-command `.env` initialization (`--init`), partial-provider startup (`--allow-partial-providers`), diagnostics (`--doctor`), and local usage stats with no prompts or keys stored (`--stats`).
+| | Chat model alone in the browser | Same model + SmartCore Studio |
+| --- | --- | --- |
+| Your files | Invisible — you upload one file at a time | Sees the workspace tree, lists, searches and reads files itself |
+| Editing code | Gives you text to copy-paste | Proposes `edit_file` / `write_file` with a diff you approve |
+| Running things | Impossible | Proposes shell commands; they run only after you approve |
+| Your device | No access at all | Computer agent: system info, processes, screen capture, open apps, mouse/keyboard — approval-gated |
+| Context | Whatever you paste | The agent loop feeds tool results back, step by step (up to 12 steps per turn) |
 
-**Studio (web UI + desktop app)**
-- Bilingual interface: Arabic RTL / English LTR (React + TypeScript, built with Vite).
-- Command-center dashboard with reliability charts and model-group analytics.
-- Key Vault for managing provider keys locally, with live provider/key switching in chat.
-- Multi-model chat with `/web` and `/image` commands.
-- Integrations view, local diagnostics, and settings.
-- Electron desktop shell with system tray; a Windows installer/portable build script is included (`desktop/build-win.ps1`).
+## How the bridge works
 
-**Workspace Agent & companions**
-- Sandboxed local workspace explorer: browse and search a chosen folder, with sensitive paths (`.env`, `.ssh`, `.git`, …) excluded.
-- Chat-driven file edits and shell commands go through an approval queue — nothing is written or executed until you approve it.
-- Playwright-based browser agent and a computer-use agent, both behind the same approval model.
-- Chrome/Edge Manifest V3 extension (`extension/`): side-panel companion for any webpage plus a pairing-token-protected Web Chat Bridge to the local Studio.
-- Image Studio and Video Studio (bring your own provider key).
+1. You open a supported chat site in Chrome/Edge and sign in as usual.
+2. The **SmartCore Studio Companion & Web Bridge** extension (Manifest V3, `extension/`) attaches that tab and connects to the local Studio backend over WebSocket: `ws://127.0.0.1:4010/api/bridge/ws`, protected by a local **pairing token** you copy from Studio into the extension side panel.
+3. The tab appears inside Studio as a model — `bridge/gemini`, `bridge/chatgpt`, `bridge/claude`, `bridge/deepseek`, … — selectable anywhere a model is used, including the Workspace Agent and Computer Agent.
+4. When the agent needs the model, Studio sends the prompt through the WebSocket; the extension types it into the real chat tab, streams the reply back delta by delta, and the harness parses the model's tool directives (strict JSON) and executes them locally: read tools run immediately inside your chosen folder; edits and commands pause in the **human approval queue**.
+5. Tool results are sent back to the model through the same bridge, so the web model keeps working with real, current state from your machine until the task is done.
 
-SmartCore improves resilience, but it cannot guarantee uptime: availability still depends on your network, provider accounts, quotas, and the models you configure.
+**Built-in site adapters:** Gemini (`gemini.google.com`), ChatGPT (`chatgpt.com`), Claude (`claude.ai`), DeepSeek (`chat.deepseek.com`), Qwen Chat, HuggingChat, plus a generic adapter for other chat UIs — and adapters are editable, so new sites can be added with selectors. A persistent Playwright session is also available as an alternative transport. The extension additionally provides a side-panel AI companion for any webpage.
+
+**Honest limits:** the bridge drives the chat site's real UI, so it depends on that site's layout (selectors may need updates when sites change), your signed-in session, and the site's own rate limits. It never bypasses login or CAPTCHA checks — if the site asks, you handle it in the tab yourself. Everything stays on loopback; the only thing leaving your machine is the prompt sent to the chat site you chose.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Clients["Clients"]
-        SDK["OpenAI-compatible apps\n(SDKs / Cline / Continue / Open WebUI)"]
-        UI["Studio Web UI\n(app/ — React + TypeScript)"]
-        Desk["Desktop App\n(desktop/ — Electron)"]
-        Ext["Browser Extension\n(extension/ — MV3 side panel)"]
+    subgraph Browser["Your browser (signed in as you)"]
+        Chat["Web chat model<br/>Gemini / ChatGPT / Claude / DeepSeek / Qwen"]
+        Ext["SmartCore Extension<br/>extension/ — MV3 + content script"]
+        Chat <-->|"types prompt, streams reply"| Ext
     end
 
     subgraph Local["Your machine (loopback only)"]
-        Studio["Studio Backend\n(scripts/studio_api.py — FastAPI)"]
-        Agent["Workspace / Browser / Computer Agents\n(scripts/workspace_agent.py et al.)"]
-        Approval["Human Approval Queue\n(file edits & OS actions)"]
-        Gateway["LLM Gateway\n(LiteLLM, config.yaml)"]
-        State[("Local state\n.env + .smartcore/")]
+        Studio["Studio Backend<br/>scripts/studio_api.py — FastAPI :4010"]
+        Bridge["Web Chat Bridge<br/>scripts/web_bridge.py"]
+        Agent["Workspace / Computer Agents<br/>scripts/workspace_agent.py, computer_agent.py"]
+        Approval["Human Approval Queue<br/>edits & commands pause here"]
+        Files[("Your workspace folder<br/>+ OS actions")]
+        Gateway["LLM Gateway (optional)<br/>LiteLLM, config.yaml :4000"]
+        UI["Studio UI / Desktop App<br/>app/ React + desktop/ Electron"]
     end
 
-    subgraph Providers["Providers (your keys)"]
-        Gemini["Gemini 2.5 Flash / Pro"]
-        DeepSeek["DeepSeek Chat / Reasoner"]
-        Other["Groq / OpenRouter\n(presets, optional)"]
-    end
-
-    SDK -->|"Bearer LITELLM_MASTER_KEY"| Gateway
-    Desk --> UI
-    UI --> Studio
-    Ext -->|"pairing token"| Studio
+    Ext <-->|"WebSocket /api/bridge/ws<br/>pairing token"| Bridge
+    Bridge --- Studio
     Studio --> Agent
-    Agent --> Approval
+    Agent -->|"read/search tools"| Files
+    Agent -->|"write/edit/run proposals"| Approval
+    Approval -->|"only after you approve"| Files
+    UI --> Studio
     Studio --> Gateway
-    Studio --- State
-    Gateway -->|"primary"| Gemini
-    Gateway -->|"fallback"| DeepSeek
-    Gateway -->|"preset routes"| Other
+    Gateway -->|"your API keys, if configured"| Providers["Gemini / DeepSeek / Groq / OpenRouter APIs"]
 ```
 
-How a request flows:
+## Supporting features
 
-1. An OpenAI-compatible client sends a request to the local gateway (`/v1`) with the master key.
-2. LiteLLM routes it to a configured deployment, balancing across the key pool and applying the retry/fallback rules from `config.yaml`.
-3. Studio chat uses the same configured provider keys and records local conversation metadata; usage statistics are stored locally without persisting prompts.
-4. Optional agents (workspace, browser, computer-use, media) run through separate backend modules and routes. File edits and OS actions are presented for your approval before execution.
+**Studio (web UI + desktop app)**
+- Bilingual interface: Arabic RTL / English LTR (React + TypeScript, built with Vite), Electron desktop shell with system tray and a Windows build script (`desktop/build-win.ps1`).
+- Multi-model chat (API models and bridged web models side by side), Key Vault for local provider keys, dashboard with reliability charts, Image/Video Studio (bring your own key).
 
-Security boundaries: Studio is a local control plane with access to secrets, files, and OS actions, so it binds to loopback only, rejects remote peers and non-local Host/Origin values, and protects sensitive `/api/*` routes with a per-process session token. The gateway authenticates with `LITELLM_MASTER_KEY` and is also loopback-only. Do not expose either directly to a LAN or the internet.
+**Workspace & computer agents**
+- Sandboxed explorer for a folder you choose; sensitive paths (`.env`, `.ssh`, `.git`, …) are excluded.
+- Approval queue for every file write and shell/OS action — nothing executes silently.
+- Playwright browser agent (`/web`) and computer-use agent (`/pc`) behind the same approval model.
+
+**LLM gateway (optional, for API models)**
+- Local OpenAI-compatible endpoint (`http://127.0.0.1:4000/v1`) over LiteLLM: model groups with fallback (Gemini → DeepSeek by default), multi-key load balancing, retries/cooldowns, presets (`default`, `free-tier`, `coding`), master-key auth, `--init` / `--doctor` / `--stats` tooling. See Configuration below.
+
+Everything binds to loopback (`127.0.0.1`) by default. SmartCore improves resilience, but it cannot guarantee uptime: availability still depends on your network, provider accounts, quotas, and the models you configure.
 
 ## Quick start
 
@@ -160,7 +157,15 @@ Build a standalone Windows installer (`.exe`) and portable binary:
 .\desktop\build-win.ps1
 ```
 
-### 5. Connect a client
+
+### 4.5. Connect a web chat model (the headline feature)
+
+1. In Chrome/Edge open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select this repo's `extension/` folder.
+2. Open the extension side panel, paste the **pairing token** shown in SmartCore Studio (bridge/integrations view), keep the Studio URL as `http://127.0.0.1:4010`, and save — the panel shows the WebSocket as connected.
+3. Open a supported chat site (e.g. https://gemini.google.com), sign in, and attach/enable that tab from the extension side panel.
+4. Back in Studio, pick the bridged model (`bridge/gemini`, `bridge/chatgpt`, …), choose a workspace folder, and ask it to work — it will read/search on its own and pause for your approval before any edit or command.
+
+### 5. Connect an API client
 
 | Setting | Value |
 | --- | --- |
