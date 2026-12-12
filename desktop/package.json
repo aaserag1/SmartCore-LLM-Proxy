@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "description": "SmartCore Studio — Open-Source AI Gateway, Key Vault, and Multi-Model Chat Desktop App",
   "main": "main.js",
-  "repository": "https://github.com/aaserag1/SmartCore-LLM-Proxy",
+  "repository": "https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent",
   "author": "Ahmed Adel (Abo Adel)",
   "license": "MIT",
   "scripts": {

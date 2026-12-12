@@ -1,56 +1,93 @@
-# SmartCore Studio & LLM Proxy
+# SmartCore Studio — Workspace Agent
 
-[![CI](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
-
-SmartCore Studio is a bilingual desktop AI workspace for chat, local projects, and browser automation. Its OpenAI-compatible gateway routes requests through LiteLLM, balances traffic across multiple API keys, retries transient failures, and supports provider fallbacks.
+### Turn any web chat model into a local agent that works on your machine
 
 > اقرأ [الدليل العربي](READMEar.md).
 
-## Download SmartCore Studio for Windows
+## Download for Windows
 
-**[Download the Windows x64 installer](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest/download/SmartCore-Studio-Setup-x64.exe)** · [Release notes and SHA-256 checksum](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest)
+**[Download SmartCore Studio for Windows x64](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest/download/SmartCore-Studio-Setup-x64.exe)** · [Release notes and SHA-256 checksum](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest)
 
-Run the installer and open **SmartCore Studio** from Start. The installer includes the desktop UI, local backend, and browser extension files. To upgrade an existing installation, quit Studio from its system tray menu and run the installer in the existing installation location. Studio keeps conversations and settings in its user data folder.
+Run the installer and open **SmartCore Studio** from Start. To upgrade, quit Studio from the system tray and run the installer in the existing installation location. Studio keeps conversations and settings in its user data folder. The installer includes the desktop app, local backend, and browser extension files.
 
-Configure an API provider in **Key Vault**, or connect an existing browser chat through **Web Bridge & Extension**.
+**The headline idea:** you already have powerful chat models open in your browser — Gemini, ChatGPT, Claude, DeepSeek. On their own they are trapped in the tab: the most you can do is upload a file, wait for an answer, and copy-paste it back yourself. **SmartCore Studio breaks that wall.** A browser extension connects the chat tab you are already signed in to, over a local WebSocket, to a harness running on your own device — and the plain chat model becomes a **workspace agent**: it sees your project folder, reads and searches your files, proposes edits, and runs actions on your machine, with every write or command waiting for your explicit approval first.
 
-## Architecture & Routing Flow
+No API key needed for the bridged model — it uses the web session you already have open.
+
+## Before / After
+
+| | Chat model alone in the browser | Same model + SmartCore Studio |
+| --- | --- | --- |
+| Your files | Invisible — you upload one file at a time | Sees the workspace tree, lists, searches and reads files itself |
+| Editing code | Gives you text to copy-paste | Proposes `edit_file` / `write_file` with a diff you approve |
+| Running things | Impossible | Proposes shell commands; they run only after you approve |
+| Your device | No access at all | Computer agent: system info, processes, screen capture, open apps, mouse/keyboard — approval-gated |
+| Context | Whatever you paste | The agent loop feeds tool results back, step by step (up to 12 steps per turn) |
+
+## How the bridge works
+
+1. You open a supported chat site in Chrome/Edge and sign in as usual.
+2. The **SmartCore Studio Companion & Web Bridge** extension (Manifest V3, `extension/`) attaches that tab and connects to the local Studio backend over WebSocket: `ws://127.0.0.1:4010/api/bridge/ws`, protected by a local **pairing token** you copy from Studio into the extension side panel.
+3. The tab appears inside Studio as a model — `bridge/gemini`, `bridge/chatgpt`, `bridge/claude`, `bridge/deepseek`, … — selectable anywhere a model is used, including the Workspace Agent and Computer Agent.
+4. When the agent needs the model, Studio sends the prompt through the WebSocket; the extension types it into the real chat tab, streams the reply back delta by delta, and the harness parses the model's tool directives (strict JSON) and executes them locally: read tools run immediately inside your chosen folder; edits and commands pause in the **human approval queue**.
+5. Tool results are sent back to the model through the same bridge, so the web model keeps working with real, current state from your machine until the task is done.
+
+**Built-in site adapters:** Gemini (`gemini.google.com`), ChatGPT (`chatgpt.com`), Claude (`claude.ai`), DeepSeek (`chat.deepseek.com`), Qwen Chat, HuggingChat, plus a generic adapter for other chat UIs — and adapters are editable, so new sites can be added with selectors. A persistent Playwright session is also available as an alternative transport. The extension additionally provides a side-panel AI companion for any webpage.
+
+The bridge depends on the chat site's layout, your signed-in session, and the site's rate limits. Complete sign-in or CAPTCHA prompts in the browser. The connection between Studio and the extension stays on loopback. The selected chat site receives the prompts, file excerpts, tool outputs, and images you send through the bridge.
+
+## Architecture
 
 ```mermaid
-flowchart LR
-    Client["Client App\n(Hermes AI / Open WebUI / Cline / SDK)"]
-    Gateway["SmartCore Gateway\nhttp://127.0.0.1:4000/v1"]
-
-    subgraph FastRoute ["Model: smart-core"]
-        GFlash["Primary: Gemini 2.5 Flash\n(Single or Multi-Key Pool)"]
-        DSChat["Fallback: DeepSeek Chat"]
-        GFlash -->|"Retry / Timeout / 429 / Context"| DSChat
+flowchart TD
+    subgraph Browser["Your browser (signed in as you)"]
+        Chat["Web chat model<br/>Gemini / ChatGPT / Claude / DeepSeek / Qwen"]
+        Ext["SmartCore Extension<br/>extension/ — MV3 + content script"]
+        Chat <-->|"types prompt, streams reply"| Ext
     end
 
-    subgraph ReasonRoute ["Model: smart-reasoning"]
-        GPro["Primary: Gemini 2.5 Pro\n(Single or Multi-Key Pool)"]
-        DSReason["Fallback: DeepSeek Reasoner"]
-        GPro -->|"Retry / Timeout / 429 / Context"| DSReason
+    subgraph Local["Your machine (loopback only)"]
+        Studio["Studio Backend<br/>scripts/studio_api.py — FastAPI :4010"]
+        Bridge["Web Chat Bridge<br/>scripts/web_bridge.py"]
+        Agent["Workspace / Computer Agents<br/>scripts/workspace_agent.py, computer_agent.py"]
+        Approval["Human Approval Queue<br/>edits & commands pause here"]
+        Files[("Your workspace folder<br/>+ OS actions")]
+        Gateway["LLM Gateway (optional)<br/>LiteLLM, config.yaml :4000"]
+        UI["Studio UI / Desktop App<br/>app/ React + desktop/ Electron"]
     end
 
-    Client -->|"Bearer LITELLM_MASTER_KEY"| Gateway
-    Gateway --> FastRoute
-    Gateway --> ReasonRoute
+    Ext <-->|"WebSocket /api/bridge/ws<br/>pairing token"| Bridge
+    Bridge --- Studio
+    Studio --> Agent
+    Agent -->|"read/search tools"| Files
+    Agent -->|"write/edit/run proposals"| Approval
+    Approval -->|"only after you approve"| Files
+    UI --> Studio
+    Studio --> Gateway
+    Gateway -->|"your API keys, if configured"| Providers["Gemini / DeepSeek / Groq / OpenRouter APIs"]
 ```
 
-## Why SmartCore?
+## Supporting features
 
-- One OpenAI-compatible endpoint for Hermes AI, Open WebUI, Cline, Roo Code, Continue.dev, scripts, and backend services.
-- Automatic retries, request timeouts, context-window fallbacks, and provider fallback (`smart-core` for fast chat, `smart-reasoning` for deep reasoning).
-- Multi-key load balancing out of the box (`GEMINI_API_KEYS=key1,key2`, `DEEPSEEK_API_KEYS=key1,key2`) without writing raw secrets into YAML.
-- Built-in routing presets (`default`, `free-tier`, `coding`), one-command `.env` initialization (`--init`), partial-provider startup (`--allow-partial-providers`), gateway diagnostics (`--doctor`), and zero-DB local usage stats (`--stats`).
-- Localhost-only defaults (`127.0.0.1:4000`) and master-key authentication.
-- Windows, macOS, Linux, and Docker Compose launch options with CI-checked LiteLLM version parity.
+**Studio (web UI + desktop app)**
 
-SmartCore improves resilience, but it cannot guarantee uptime: availability still depends on your network, provider accounts, quotas, and the models you configure.
+- Bilingual interface: Arabic RTL / English LTR (React + TypeScript, built with Vite), Electron desktop shell with system tray and a Windows build script (`desktop/build-win.ps1`).
+- Multi-model chat (API models and bridged web models side by side), Key Vault for local provider keys, dashboard with reliability charts, Image/Video Studio (bring your own key).
+- Use **Skills** for reusable workflows. Add a project skill at `.smartcore/skills/<name>/SKILL.md` in an attached workspace.
+- Connect **MCP** servers from **Integrations & Doctor** over local stdio or HTTP/SSE. Studio requests approval when an MCP tool requires it.
+
+**Workspace & computer agents**
+
+- Sandboxed explorer for a folder you choose; sensitive paths (`.env`, `.ssh`, `.git`, …) are excluded.
+- Approval queue for every file write and shell/OS action — nothing executes silently.
+- After you approve a terminal command, Studio sends its exit status, `stdout`, and `stderr` back to the same conversation automatically.
+- Screen captures are passed as image inputs to compatible vision models and supported Web Bridge adapters.
+- Playwright browser agent (`/web`) and computer-use agent (`/pc`) behind the same approval model.
+
+**LLM gateway (optional, for API models)**
+- Local OpenAI-compatible endpoint (`http://127.0.0.1:4000/v1`) over LiteLLM: model groups with fallback (Gemini → DeepSeek by default), multi-key load balancing, retries/cooldowns, presets (`default`, `free-tier`, `coding`), master-key auth, `--init` / `--doctor` / `--stats` tooling. See Configuration below.
+
+Everything binds to loopback (`127.0.0.1`) by default. SmartCore improves resilience, but it cannot guarantee uptime: availability still depends on your network, provider accounts, quotas, and the models you configure.
 
 ## Quick start
 
@@ -74,7 +111,7 @@ Activate the environment:
 source .venv/bin/activate
 ```
 
-Install the pinned dependency:
+Install the pinned dependency (Python 3.10+):
 
 ```bash
 python -m pip install --upgrade pip
@@ -83,21 +120,13 @@ python -m pip install -r requirements.txt
 
 ### 2. Initialize `.env` and secrets
 
-Initialize `.env` automatically (creates `.env` from `.env.example` and generates a secure `LITELLM_MASTER_KEY`):
-
 ```bash
 python scripts/start_proxy.py --init
 ```
 
-Then open `.env` and add your provider credentials:
+This creates `.env` from `.env.example` and generates a secure `LITELLM_MASTER_KEY`. Then open `.env` and add your provider credentials (see [Configuration](#configuration)). Never commit `.env` or real credentials.
 
-- `GEMINI_API_KEY`: your Google AI Studio API key (or `GEMINI_API_KEYS=k1,k2` for multi-key load balancing).
-- `DEEPSEEK_API_KEY`: your DeepSeek API key (or `DEEPSEEK_API_KEYS=k1,k2`).
-- `LITELLM_MASTER_KEY`: auto-generated private gateway key beginning with `sk-`.
-
-The tracked [`config.yaml`](config.yaml) contains only `os.environ/...` references. Never commit `.env` or real credentials.
-
-### 3. Validate, diagnose, and run
+### 3. Validate, diagnose, and run the gateway
 
 ```bash
 python scripts/start_proxy.py --check-only
@@ -105,106 +134,56 @@ python scripts/start_proxy.py --doctor
 python scripts/start_proxy.py
 ```
 
-If you only have one provider key configured so far, start in partial-provider mode:
+If you only have one provider key so far, start in partial-provider mode:
 
 ```bash
 python scripts/start_proxy.py --allow-partial-providers
 ```
 
-Platform shortcuts are also available:
+Platform shortcuts: `.\Run_LiteLLM.bat` or `.\run.ps1` on Windows, `./run.sh` on macOS/Linux. The default endpoint is `http://127.0.0.1:4000/v1`.
 
-```powershell
-# Windows
-.\Run_LiteLLM.bat
-# or
-.\run.ps1
-```
+### 4. Run SmartCore Studio
 
 ```bash
-# macOS / Linux
-./run.sh
-```
+# Build the React UI
+cd app
+npm install
+npm run build
 
-The default endpoint is `http://127.0.0.1:4000/v1`.
-
-### SmartCore Studio features
-
-- Work in an Arabic RTL or English LTR interface with chat history, local project browsing, Key Vault, and diagnostics.
-- Attach a project folder to chat for file inspection, approved edits, and terminal commands. Approving a terminal command also sends its exit status, `stdout`, and `stderr` back to the conversation automatically.
-- Use **Skills** to run reusable workflows from chat. Add a `SKILL.md` under `.smartcore/skills/<name>/` in an attached project to share a project skill.
-- Add and inspect **MCP** servers in **Integrations & Doctor**. Studio supports local stdio servers and HTTP/SSE transports, and asks for approval when a tool requires it.
-- Use screenshots as image attachments with compatible vision models and supported Web Bridge adapters. Studio also includes a Playwright browser agent and image and video tools.
-
-### Connect a browser chat
-
-1. In Studio, open **Web Bridge & Extension** and open the bundled extension folder.
-2. In Chrome or Edge, open the browser's Extensions page, enable **Developer mode**, and select **Load unpacked**. Choose the folder from Studio.
-3. Open the SmartCore side panel. Copy the **Studio / Side Panel URL** and **Local Pairing Token** from Studio into the extension and select **Save & Connect**.
-4. Open a signed-in chat such as Gemini, select **Web Bridge** in the side panel, and attach the tab. Select the attached tab as the model in Studio chat.
-
-### Run or build Studio from source
-
-From the repository root, build the UI and launch Studio. Use either launch command.
-
-```powershell
-npm --prefix app ci
-npm --prefix app run build
+# Run in your browser via the Studio backend
+cd ..
 python scripts/studio_api.py --open
-
-npm --prefix desktop ci
-npm --prefix desktop start
 ```
 
-Run `.\desktop\build-win.ps1` from PowerShell to build the Windows installer and portable executable from source.
-
-### 4. Routing presets & multi-key pooling
-
-Inspect or switch built-in presets at any time:
+Or launch the Electron desktop app (with system tray):
 
 ```bash
-python scripts/presets.py --list
-python scripts/start_proxy.py --preset free-tier --check-only
-python scripts/start_proxy.py --init --preset coding
+cd desktop
+npm install
+npm start
 ```
 
-| Preset | Models Included | Best For |
-| --- | --- | --- |
-| `default` | `smart-core`, `smart-reasoning` | Gemini primary + DeepSeek fallback |
-| `free-tier` | `smart-core`, `smart-reasoning`, `groq-fast`, `openrouter-free` | Free/low-cost multi-provider fallback chain |
-| `coding` | `smart-fast`, `smart-core`, `smart-reasoning` | Coding agents (`Hermes AI`, `Cline`, `Roo Code`, `Continue`) |
+Build a standalone Windows installer (`.exe`) and portable binary:
 
-To balance load across multiple keys for any provider (for example `GEMINI_API_KEY`), define `GEMINI_API_KEYS=key1,key2` (or `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`) in `.env`. SmartCore expands them into load-balanced deployments in memory/temporary `.smartcore/runtime_config.yaml` using environment references only.
-
-### 5. Local usage stats & diagnostics
-
-Check local request counts, provider split, fallback rate, latency, and token totals (no prompts or API keys are stored):
-
-```bash
-python scripts/start_proxy.py --stats
-python scripts/stats.py --hours 24 --json
-python scripts/start_proxy.py --reset-stats
+```powershell
+.\desktop\build-win.ps1
 ```
 
-Run the standalone doctor check (add `--offline` to skip upstream API probes):
 
-```bash
-python scripts/doctor.py
-python scripts/doctor.py --offline --allow-partial-providers
-```
+### 4.5. Connect a browser chat
 
-### 6. Connect a client (Hermes AI, Cline, Continue, Open WebUI, SDKs)
+1. Open **Web Bridge & Extension** in Studio and open the bundled extension folder. From a source checkout, use `extension/`.
+2. In Chrome or Edge, open the browser's Extensions page, enable **Developer mode**, select **Load unpacked**, and choose the extension folder.
+3. Open the SmartCore side panel, copy the **Studio / Side Panel URL** and **Local Pairing Token** from Studio, then select **Save & Connect**.
+4. Open a signed-in chat such as Gemini, attach its tab in the side panel, and select the attached tab as the model in Studio.
 
-Use these values in any OpenAI-compatible client:
+### 5. Connect an API client
 
 | Setting | Value |
 | --- | --- |
 | Base URL | `http://127.0.0.1:4000/v1` |
 | API key | The value of `LITELLM_MASTER_KEY` |
 | Model | `smart-core` (fast) or `smart-reasoning` (deep reasoning) |
-
-#### Client snippets
-
-- **OpenAI Python SDK:**
 
 ```python
 from openai import OpenAI
@@ -220,75 +199,102 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-- **cURL test:**
+### Presets, stats, and diagnostics
 
 ```bash
-curl http://127.0.0.1:4000/v1/chat/completions \
-  -H "Authorization: Bearer YOUR_LITELLM_MASTER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"smart-core","messages":[{"role":"user","content":"Hello!"}]}'
+python scripts/presets.py --list
+python scripts/start_proxy.py --preset free-tier --check-only
+python scripts/start_proxy.py --init --preset coding
+
+python scripts/start_proxy.py --stats
+python scripts/stats.py --hours 24 --json
+python scripts/doctor.py --offline --allow-partial-providers
 ```
 
-- **Cline / Roo Code / Continue.dev / Open WebUI:** Select **OpenAI Compatible**, set Base URL to `http://127.0.0.1:4000/v1`, API Key to your `LITELLM_MASTER_KEY`, and Model ID to `smart-core` or `smart-reasoning`.
-
-| Model Group | Primary Model | Fallback Model | Use Case |
-| --- | --- | --- | --- |
-| `smart-core` | `gemini/gemini-2.5-flash` | `deepseek/deepseek-chat` | Fast everyday chat & coding |
-| `smart-reasoning` | `gemini/gemini-2.5-pro` | `deepseek/deepseek-reasoner` | Complex analysis & reasoning |
-
-## Docker Compose
-
-Docker Compose uses the same `.env` and `config.yaml`:
+### Docker Compose (gateway only)
 
 ```bash
 docker compose up -d
 docker compose ps
 docker compose logs -f smartcore
-```
-
-Stop it with:
-
-```bash
 docker compose down
 ```
 
-The container port is published only on `127.0.0.1` by default, and the image tag is kept synchronized with `requirements.txt` and verified in CI.
+The container port is published only on `127.0.0.1` by default.
 
-## Customize routing & validation
+## Configuration
 
-Edit `config.yaml` to add a provider or deployment. Keep every credential as an `os.environ/VARIABLE_NAME` reference.
+All secrets live in `.env` (created from `.env.example`); `config.yaml` only holds `os.environ/...` references.
 
-Deployments sharing the same `model_name` form a load-balanced pool. A different model group can be placed in `router_settings.fallbacks` or `router_settings.context_window_fallbacks`. Run this after every change:
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Yes (default config) | Google AI Studio key for the primary models |
+| `DEEPSEEK_API_KEY` | Yes (default config) | DeepSeek key for the fallback models |
+| `GEMINI_API_KEYS` / `DEEPSEEK_API_KEYS` | No | Comma-separated multi-key pools for load balancing |
+| `GROQ_API_KEY` | No | Groq models in the `free-tier` / `coding` presets |
+| `OPENROUTER_API_KEY` | No | OpenRouter free models in the `free-tier` preset |
+| `OPENAI_API_KEY` | No | Optional provider / Image & Video Studio |
+| `FAL_KEY` | No | Optional media provider for Image & Video Studio |
+| `LITELLM_MASTER_KEY` | Yes | Gateway authentication key (auto-generated by `--init`, starts with `sk-`) |
+| `HOST` / `PORT` | No | Local listener for `scripts/start_proxy.py` (default `127.0.0.1` / `4000`) |
+
+To customize routing, edit `config.yaml`: deployments sharing the same `model_name` form a load-balanced pool, and `router_settings.fallbacks` / `context_window_fallbacks` define the fallback chains. Validate after every change:
 
 ```bash
 python scripts/check_config.py config.yaml --check-versions
-```
-
-Use `--check-env` to also verify that all referenced variables are populated:
-
-```bash
 python scripts/check_config.py config.yaml --env-file .env --check-env
 ```
 
-See the [LiteLLM provider documentation](https://docs.litellm.ai/docs/providers) for supported provider prefixes and parameters.
+Local runtime state (settings, conversations, metrics, media metadata, bridge/workspace state) lives in `.smartcore/` and should not be committed.
 
-## Security notes
+## Project structure
 
-- Keep the default `127.0.0.1` host unless you intentionally add TLS, firewall rules, and proper access controls.
-- Do not reuse a provider API key as `LITELLM_MASTER_KEY`.
-- Rotate any key that has been printed, committed, or shared accidentally.
-- Dependencies and the Docker image are pinned intentionally and verified to match in CI. Review release notes before upgrading them.
-- Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
+```text
+.
+├── app/                  # Studio web UI (React + TypeScript + Vite, Arabic RTL / English LTR)
+│   └── src/
+│       ├── components/   # Dashboard, Chat, Key Vault, Browser, Computer Use, Media, …
+│       ├── api.ts        # HTTP API client for the Studio backend
+│       └── i18n.ts       # Arabic/English strings
+├── desktop/              # Electron shell (tray, Windows packaging via build-win.ps1)
+├── extension/            # Chrome/Edge MV3 side-panel companion + Web Chat Bridge
+├── scripts/              # Python backend and tooling
+│   ├── start_proxy.py    # Gateway launcher (--init / --doctor / --stats / --preset)
+│   ├── studio_api.py     # Studio backend (FastAPI app composition)
+│   ├── studio_*_routes.py# Focused route modules (chat, workspace, browser, media, …)
+│   ├── workspace_agent.py# Sandboxed workspace explorer + approval queue
+│   ├── browser_agent.py  # Playwright browser agent
+│   ├── computer_agent.py # Computer-use agent
+│   ├── web_bridge.py     # Extension bridge manager
+│   ├── media_studio.py   # Image/Video Studio (BYOK)
+│   ├── presets.py        # Routing presets (default / free-tier / coding)
+│   ├── check_config.py   # Config validation
+│   ├── doctor.py         # Diagnostics
+│   └── stats.py          # Local usage statistics
+├── tests/                # Backend test suite (unittest)
+├── docs/architecture.md  # Maintained architecture notes
+├── config.yaml           # Gateway model deployments + fallback routing
+├── docker-compose.yml    # Gateway container (loopback-published)
+├── .env.example          # Environment template (no real secrets)
+├── run.sh / run.ps1 / Run_LiteLLM.bat
+└── requirements.txt      # Pinned LiteLLM proxy dependency
+```
 
-## Contributing
-
-Issues and pull requests are welcome! Check the [open issues](https://github.com/aaserag1/SmartCore-LLM-Proxy/issues) for `good first issue` tasks, read [CONTRIBUTING.md](CONTRIBUTING.md), follow the [Code of Conduct](CODE_OF_CONDUCT.md), and run:
+## Development
 
 ```bash
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py config.yaml --check-versions
+cd app && npm run build
 ```
+
+## Security notes
+
+- Keep the default `127.0.0.1` host unless you intentionally add TLS, firewall rules, and proper access controls.
+- Do not reuse a provider API key as `LITELLM_MASTER_KEY`, and rotate any key that has been printed, committed, or shared accidentally.
+- Treat browser-bridge pairing tokens as secrets, and keep human approval enabled for workspace writes and computer/terminal actions.
+- Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
 
 ## License
 
