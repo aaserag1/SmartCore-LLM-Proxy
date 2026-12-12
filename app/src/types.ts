@@ -11,6 +11,7 @@ export type TabId =
   | "videos"
   | "keys"
   | "integrations"
+  | "skills"
   | "settings";
 
 export interface GatewayStatus {
@@ -171,6 +172,8 @@ export interface ChatMessage {
     tool_trace?: Array<{ step: number; tool: string; summary: string }>;
     pending_actions?: WorkspaceAction[];
     resumed_action_id?: string;
+    skill?: string;
+    mcp_servers?: string[];
   };
   created_at: string;
 }
@@ -335,7 +338,7 @@ export interface WorkspaceFileReadResponse {
 
 export interface WorkspaceAction {
   id: string;
-  scope?: "workspace" | "computer";
+  scope?: "workspace" | "computer" | "mcp";
   conversation_id: string;
   workspace_root: string;
   tool:
@@ -345,7 +348,8 @@ export interface WorkspaceAction {
     | "run_terminal"
     | "open_app"
     | "mouse_action"
-    | "keyboard_action";
+    | "keyboard_action"
+    | "mcp_call";
   args: Record<string, unknown>;
   reason: string;
   preview: string;
@@ -418,3 +422,102 @@ export type ActionOutputEvent =
   | { type: "final"; action: WorkspaceAction }
   | { type: "heartbeat" }
   | { type: "error"; message: string };
+
+export type SkillMode = "workspace" | "computer" | "browser" | "chat";
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  description_ar: string;
+  title_ar: string;
+  mode: SkillMode | null;
+  allow_mutations: boolean | null;
+  argument_hint: string;
+  source: "builtin" | "user" | "project";
+  editable: boolean;
+  enabled: boolean;
+  path: string;
+}
+
+export interface SkillDetail extends SkillSummary {
+  body: string;
+}
+
+export interface SkillSavePayload {
+  description: string;
+  body: string;
+  mode: SkillMode | null;
+  allow_mutations: boolean | null;
+  argument_hint: string;
+  title_ar: string;
+  description_ar: string;
+}
+
+export type McpTransport = "stdio" | "http" | "sse";
+export type McpServerState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "disconnected"
+  | "error"
+  | "disabled"
+  | "untrusted"
+  | "invalid";
+
+export interface McpToolInfo {
+  name: string;
+  title: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  read_only: boolean;
+  destructive: boolean;
+  always_allow: boolean;
+}
+
+export interface McpServerStatus {
+  name: string;
+  type: McpTransport | "invalid";
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  timeout: number | null;
+  description: string;
+  disabled: boolean;
+  trusted: boolean;
+  always_allow: string[];
+  status: McpServerState;
+  error: string;
+  server_info: { name?: string; version?: string; protocol_version?: string; instructions?: string };
+  tools: McpToolInfo[];
+}
+
+export interface McpServersResponse {
+  available: boolean;
+  config_path: string;
+  servers: McpServerStatus[];
+}
+
+export interface McpServerConfigPayload {
+  type?: McpTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  timeout?: number;
+  description?: string;
+  disabled?: boolean;
+  alwaysAllow?: string[];
+}
+
+export interface McpToolCallResult {
+  server: string;
+  tool: string;
+  text: string;
+  is_error: boolean;
+  duration_s: number;
+}

@@ -1,5 +1,6 @@
 """Conversation, chat streaming, and tool-routing API endpoints."""
 
+import asyncio
 import json
 import re
 from contextlib import aclosing
@@ -9,7 +10,10 @@ from typing import Any, Callable
 from browser_agent import run_ai_browser_task
 from chat_engine import ChatStore
 from computer_agent import ComputerUseManager, run_computer_chat_turn
+from mcp_agent import prepare_mcp_context, run_mcp_chat_turn
+from mcp_client import McpManager
 from media_studio import MediaStore, generate_image
+from skills import Skill, SkillRegistry, parse_invocation, render_skill_prompt
 from studio_models import ChatCreateBody, ChatMessageBody
 from studio_runtime import GatewayProcessManager, effective_env as _effective_env
 from workspace_agent import WorkspaceManager, run_workspace_chat_turn, validate_workspace_root
@@ -27,12 +31,45 @@ def create_chat_router(
     env_file: Path,
     media_root: Path,
     _route_chat_turn: Callable[..., Any],
+    skill_registry: SkillRegistry | None = None,
+    mcp_manager: McpManager | None = None,
 ) -> Any:
     from fastapi import APIRouter, HTTPException
     from fastapi.responses import StreamingResponse
 
     router = APIRouter()
     active_resumptions: set[str] = set()
+    terminal_approvals: dict[str, asyncio.Task[dict[str, Any]]] = {}
+
+    def model_text(message: dict[str, Any], workspace_root: str | None) -> str:
+        """User turns that invoked a skill are replayed to models as the expanded skill prompt."""
+        meta = message.get("meta") or {}
+        name = meta.get("skill") if message.get("role") == "user" else None
+        if name and skill_registry is not None:
+            skill = skill_registry.get(str(name), workspace_root)
+            if skill is not None:
+                return render_skill_prompt(skill, str(meta.get("skill_args") or ""))
+        return message["content"]
+
+    def apply_skill_routing(body: ChatMessageBody, skill: Skill) -> ChatMessageBody:
+        """Route a slash-invoked skill to its agent mode; skills may only restrict mutations."""
+        update: dict[str, Any] = {}
+        if skill.mode == "workspace":
+            if not (body.workspace_root and body.workspace_root.strip()):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"/{skill.name} works on a project folder. Attach a folder first.",
+                )
+            update.update(use_computer=False, use_browser=False)
+        elif skill.mode == "computer":
+            update.update(use_computer=True, use_browser=False)
+        elif skill.mode == "browser":
+            update.update(use_browser=True, use_computer=False)
+        elif skill.mode == "chat":
+            update.update(use_browser=False, use_computer=False, workspace_root=None)
+        if skill.allow_mutations is False:
+            update["allow_workspace_mutations"] = False
+        return body.model_copy(update=update) if update else body
 
     @router.get("/api/chats")
     def api_list_chats() -> dict[str, Any]:
@@ -68,17 +105,21 @@ def create_chat_router(
         if resume_id:
             if resume_id in active_resumptions:
                 raise HTTPException(status_code=409, detail="This result is already being continued.")
-            action = computer_manager.get_action(resume_id) or workspace_manager.get_action(resume_id)
+            action = (
+                computer_manager.get_action(resume_id)
+                or workspace_manager.get_action(resume_id)
+                or (mcp_manager.get_action(resume_id) if mcp_manager is not None else None)
+            )
             if not action or action.get("conversation_id") != conv_id:
                 raise HTTPException(status_code=404, detail="Action not found in this conversation.")
             if action.get("status") not in ("executed", "failed", "cancelled"):
                 raise HTTPException(status_code=409, detail="Wait for the approved action to finish.")
             origin = None
-            original_task = ""
+            original_message: dict[str, Any] | None = None
             for message in conv["messages"]:
                 meta = message.get("meta") or {}
                 if message["role"] == "user" and not meta.get("resumed_action_id") and origin is None:
-                    original_task = message["content"]
+                    original_message = message
                 if any(item.get("id") == resume_id for item in meta.get("pending_actions") or []):
                     origin = message
                 if message["role"] == "assistant" and meta.get("resumed_action_id") == resume_id:
@@ -97,7 +138,9 @@ def create_chat_router(
                 "use_computer": bool(origin_meta.get("computer_use")),
                 "workspace_root": origin_meta.get("workspace_root"),
                 "allow_workspace_mutations": routing.get("allow_workspace_mutations", body.allow_workspace_mutations),
+                "mcp_servers": routing.get("mcp_servers") or origin_meta.get("mcp_servers"),
             })
+            original_task = model_text(original_message, body.workspace_root) if original_message else ""
             text = text or f"Continue after {action['tool']} ({action['status']})"
             result = {key: action.get(key, "") for key in ("tool", "status", "output", "error")}
             action_observation = (
@@ -110,6 +153,16 @@ def create_chat_router(
         if not text:
             raise HTTPException(status_code=400, detail="Message content cannot be empty.")
 
+        skill: Skill | None = None
+        skill_args = ""
+        invocation = None if resume_id else parse_invocation(text)
+        if invocation and skill_registry is not None:
+            skill = skill_registry.get(invocation[0], body.workspace_root, enabled_only=True)
+            if skill is not None:
+                skill_args = invocation[1]
+                body = apply_skill_routing(body, skill)
+        skill_prompt = render_skill_prompt(skill, skill_args) if skill else ""
+
         # Auto-title new conversations from the first user prompt
         if not conv["messages"] and conv["title"] in ("New Chat", "محادثة جديدة"):
             auto_title = text[:48] + ("..." if len(text) > 48 else "")
@@ -119,15 +172,20 @@ def create_chat_router(
 
         previous = conv["messages"][-1] if conv["messages"] else None
         retry = resume_id and previous and (previous.get("meta") or {}).get("resumed_action_id") == resume_id
+        user_meta: dict[str, Any] = {}
+        if resume_id:
+            user_meta["resumed_action_id"] = resume_id
+        if skill:
+            user_meta.update(skill=skill.name, skill_args=skill_args)
         user_msg = previous if retry else chat_store.add_message(
             conv_id, role="user", content=text, model_requested=body.model,
-            meta={"resumed_action_id": resume_id} if resume_id else None,
+            meta=user_meta or None,
         )
         history = [
-            {"role": m["role"], "content": m["content"]}
+            {"role": m["role"], "content": model_text(m, body.workspace_root)}
             for m in (conv["messages"][:-1] if retry else conv["messages"])
             if m["role"] in ("system", "user", "assistant")
-        ] + [{"role": "user", "content": action_observation or text}]
+        ] + [{"role": "user", "content": action_observation or skill_prompt or text}]
 
         env_map = _effective_env(env_file)
         gw = gateway.status()
@@ -145,9 +203,12 @@ def create_chat_router(
                     "preferred_provider": body.preferred_provider,
                     "preferred_key_index": body.preferred_key_index,
                     "allow_workspace_mutations": body.allow_workspace_mutations,
+                    "mcp_servers": body.mcp_servers or [],
                 }
             if resume_id:
                 meta["resumed_action_id"] = resume_id
+            if skill:
+                meta["skill"] = skill.name
             return meta or None
 
         agent_model = body.model
@@ -214,7 +275,7 @@ def create_chat_router(
                 return
 
             if not resume_id and (text.startswith("/web ") or body.use_browser):
-                query_text = text[5:].strip() if text.startswith("/web ") else text
+                query_text = text[5:].strip() if text.startswith("/web ") else (skill_prompt or text)
                 url_match = re.search(r"https?://\S+", query_text)
                 start_url = url_match.group(0) if url_match else None
                 try:
@@ -254,6 +315,13 @@ def create_chat_router(
                     yield {"type": "error", "message": str(exc)}
                 return
 
+            mcp_ctx = await prepare_mcp_context(mcp_manager, body.mcp_servers)
+            if mcp_ctx is not None and not mcp_ctx.active:
+                # Selected servers are all unavailable: say why, then answer without tools.
+                for note in mcp_ctx.notes:
+                    yield {"type": "tool_log", "step": 0, "tool": "mcp", "summary": note}
+                mcp_ctx = None
+
             if body.use_computer or (not resume_id and text.startswith("/pc ")):
                 ws_root = None
                 if body.workspace_root and body.workspace_root.strip():
@@ -274,6 +342,8 @@ def create_chat_router(
                     workspace_manager=workspace_manager,
                     workspace_root=ws_root,
                     llm_runner=run_agent_model,
+                    skill_registry=skill_registry,
+                    mcp=mcp_ctx,
                 ):
                     yield event
                 return
@@ -288,6 +358,19 @@ def create_chat_router(
                 async for event in run_workspace_chat_turn(
                     workspace_manager=workspace_manager,
                     workspace_root=ws_root,
+                    conversation_id=conv_id,
+                    history=history,
+                    allow_mutations=bool(body.allow_workspace_mutations),
+                    llm_runner=run_agent_model,
+                    skill_registry=skill_registry,
+                    mcp=mcp_ctx,
+                ):
+                    yield event
+                return
+
+            if mcp_ctx is not None:
+                async for event in run_mcp_chat_turn(
+                    ctx=mcp_ctx,
                     conversation_id=conv_id,
                     history=history,
                     allow_mutations=bool(body.allow_workspace_mutations),
@@ -371,5 +454,50 @@ def create_chat_router(
                     yield f"data: {json.dumps(event)}\n\n"
 
         return StreamingResponse(sse_events(), media_type="text/event-stream")
+
+    @router.post("/api/chats/{conv_id}/terminal-actions/{action_id}/approve")
+    async def api_approve_terminal_action(conv_id: str, action_id: str) -> dict[str, Any]:
+        manager = computer_manager if action_id.startswith("pc_") else workspace_manager
+        action = manager.get_action(action_id)
+        if not action or action["conversation_id"] != conv_id:
+            raise HTTPException(status_code=404, detail="Action not found in this conversation.")
+        if action["tool"] not in ("run_command", "run_terminal"):
+            raise HTTPException(status_code=400, detail="This approval endpoint requires a terminal command.")
+
+        existing = terminal_approvals.get(action_id)
+        if existing is not None:
+            return await asyncio.shield(existing)
+        if action["status"] != "pending":
+            raise HTTPException(status_code=409, detail=f"Action is already {action['status']}.")
+        conversation = chat_store.get_conversation(conv_id)
+        if not conversation or not any(
+            item.get("id") == action_id
+            for message in conversation["messages"]
+            for item in (message.get("meta") or {}).get("pending_actions") or []
+        ):
+            raise HTTPException(status_code=409, detail="The action proposal has not been saved yet.")
+
+        async def approve_and_continue() -> dict[str, Any]:
+            try:
+                try:
+                    result = await manager.approve_action(action_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                continuation_error = ""
+                if result["status"] in ("executed", "failed"):
+                    try:
+                        await api_send_message(
+                            conv_id, ChatMessageBody(content="", resume_action_id=action_id, stream=False)
+                        )
+                    except HTTPException as exc:
+                        continuation_error = str(exc.detail)
+                return {"action": result, "continuation_error": continuation_error}
+            finally:
+                terminal_approvals.pop(action_id, None)
+
+        # Finishing the chat turn belongs to Studio, even if the view is closed.
+        task = asyncio.create_task(approve_and_continue())
+        terminal_approvals[action_id] = task
+        return await asyncio.shield(task)
 
     return router

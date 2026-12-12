@@ -15,6 +15,7 @@ import {
   Radio,
   Search,
   Settings,
+  Sparkles,
   Video,
   X,
 } from "lucide-react";
@@ -28,6 +29,7 @@ import { KeyVaultView } from "./components/KeyVaultView";
 import { MediaStudioView } from "./components/MediaStudioView";
 import { QuickExtensionDrawer } from "./components/QuickExtensionDrawer";
 import { SettingsView } from "./components/SettingsView";
+import { SkillsView } from "./components/SkillsView";
 import { StudioHome } from "./components/StudioHome";
 import { WebBridgeView } from "./components/WebBridgeView";
 import { Badge, Button, IconButton, Skeleton, StatusDot, gatewayTone } from "./components/ui";
@@ -50,7 +52,11 @@ import type {
 
 export function App() {
   const [tab, setTab] = useState<TabId>("home");
-  const [chatEntry, setChatEntry] = useState<{ conversationId?: string | null; workspacePickerRequest: number }>();
+  const [chatEntry, setChatEntry] = useState<{
+    conversationId?: string | null;
+    workspacePickerRequest: number;
+    prefill?: string;
+  }>();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -239,12 +245,13 @@ export function App() {
       icon: KeyRound,
       badge: configuredKeyCount > 0 ? String(configuredKeyCount) : undefined,
     },
+    { id: "skills", label: t.navSkills, icon: Sparkles },
     { id: "integrations", label: t.navIntegrations, icon: Plug },
     { id: "settings", label: t.navSettings, icon: Settings },
   ];
 
   const navGroups = [
-    { label: t.navGroupWorkspace, ids: ["home", "chat"] as TabId[] },
+    { label: t.navGroupWorkspace, ids: ["home", "chat", "skills"] as TabId[] },
     { label: t.navGroupTools, ids: ["computer", "browser", "bridge"] as TabId[] },
     { label: t.navGroupStudio, ids: ["images", "videos"] as TabId[] },
     { label: t.navGroupManage, ids: ["dashboard", "keys", "integrations", "settings"] as TabId[] },
@@ -475,6 +482,7 @@ export function App() {
               t={t}
               initialConversationId={chatEntry?.conversationId}
               workspacePickerRequest={chatEntry?.workspacePickerRequest}
+              initialInput={chatEntry?.prefill}
               models={health?.models ?? []}
               keyInventory={keys}
               activeWorkspace={activeWorkspace}
@@ -482,6 +490,7 @@ export function App() {
               onAttachWorkspace={handleAttachWorkspace}
               onClearWorkspace={() => setActiveWorkspace(null)}
               onStatsRefresh={() => void api.getStats().then(setStats)}
+              onManageMcp={() => navigate("integrations")}
             />
           )}
 
@@ -516,6 +525,18 @@ export function App() {
               presets={presets}
               activePreset={health?.active_preset ?? "default"}
               onRefresh={() => void refreshAll()}
+            />
+          )}
+
+          {tab === "skills" && (
+            <SkillsView
+              t={t}
+              workspaceRoot={activeWorkspace?.root ?? null}
+              onUseSkill={(name) => {
+                // Start a fresh chat with the command typed in, ready for arguments.
+                setChatEntry({ conversationId: null, workspacePickerRequest: 0, prefill: `/${name} ` });
+                setTab("chat");
+              }}
             />
           )}
 

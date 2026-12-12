@@ -1,2 +1,4 @@
 # Keep this version pinned. Review LiteLLM release notes and security notices before updating.
 litellm[proxy]==1.106.2
+# MCP client SDK (Studio connects to local stdio and remote HTTP MCP servers).
+mcp==2.3.0

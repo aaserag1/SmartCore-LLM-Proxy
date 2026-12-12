@@ -48,6 +48,10 @@ from studio_browser_routes import create_browser_router  # noqa: E402
 from studio_computer_routes import create_computer_router  # noqa: E402
 from studio_media_routes import create_media_router  # noqa: E402
 from studio_workspace_routes import create_workspace_router  # noqa: E402
+from studio_skills_routes import create_skills_router  # noqa: E402
+from studio_mcp_routes import create_mcp_router  # noqa: E402
+from mcp_client import McpManager  # noqa: E402
+from skills import SkillRegistry  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -62,6 +66,7 @@ from studio_models import BridgeCompanionBody
 from studio_runtime import (
     GatewayProcessManager,
     current_studio_port as _current_studio_port,
+    effective_env as _effective_env,
     is_loopback_host as _is_loopback_host,
     load_studio_settings as _load_studio_settings,
     save_studio_settings as _save_studio_settings,
@@ -118,6 +123,8 @@ def create_app(
         media_root=media_root,
     )
     background_tasks: set[asyncio.Task[Any]] = set()
+    # ${VAR} references in MCP env/headers resolve from the Key Vault .env.
+    mcp_manager = McpManager(project_root, env_provider=lambda: _effective_env(env_file))
     initial_settings = _load_studio_settings(cfg_settings_path)
     gateway = GatewayProcessManager(
         project_root=project_root, config_path=cfg_path, env_path=env_file
@@ -144,6 +151,7 @@ def create_app(
         yield
         for task in list(background_tasks):
             task.cancel()
+        await mcp_manager.shutdown()
         await browser_manager.close(include_persistent=True)
         gateway.stop()
 
@@ -204,6 +212,9 @@ def create_app(
         allow_headers=["*"],
     )
     app.include_router(create_workspace_router(workspace_manager))
+    skill_registry = SkillRegistry(project_root)
+    app.include_router(create_skills_router(skill_registry))
+    app.include_router(create_mcp_router(mcp_manager))
     app.include_router(create_computer_router(computer_manager, media_root))
     app.include_router(
         create_browser_router(
@@ -312,6 +323,8 @@ def create_app(
             env_file=env_file,
             media_root=media_root,
             _route_chat_turn=_route_chat_turn,
+            skill_registry=skill_registry,
+            mcp_manager=mcp_manager,
         )
     )
     app.include_router(

@@ -25,6 +25,8 @@ TOOL_FIELDS: dict[str, dict[str, Any]] = {
     "navigate": {"url": "https://...", "reason": "why"},
     "click": {"selector": "CSS selector", "reason": "why"},
     "fill": {"selector": "CSS selector", "value": "text", "submit": True, "reason": "why"},
+    "use_skill": {"name": "skill-name"},
+    "mcp": {"server": "server-name", "name": "tool-name", "arguments": {}, "reason": "why"},
     "done": {"answer": "clear final answer in the user's language"},
 }
 

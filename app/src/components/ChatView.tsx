@@ -14,6 +14,7 @@ import {
   Monitor,
   PanelLeft,
   PanelLeftClose,
+  PlugZap,
   Search,
   ShieldAlert,
   SlidersHorizontal,
@@ -31,18 +32,23 @@ import type {
   ConversationDetail,
   ConversationSummary,
   KeyInventoryResponse,
+  McpServerStatus,
+  SkillMode,
+  SkillSummary,
   WorkspaceAction,
   WorkspaceFileReadResponse,
   WorkspaceRecentFolder,
   WorkspaceTreeResponse,
 } from "../types";
 import { Markdown } from "./Markdown";
+import { modeLabel, skillDescription, skillTitle } from "./SkillsView";
 import { Badge, Button, IconButton } from "./ui";
 
 interface ChatViewProps {
   t: Record<string, string>;
   initialConversationId?: string | null;
   workspacePickerRequest?: number;
+  initialInput?: string;
   models: string[];
   keyInventory: KeyInventoryResponse | null;
   activeWorkspace: WorkspaceTreeResponse | null;
@@ -50,6 +56,7 @@ interface ChatViewProps {
   onAttachWorkspace: (path: string) => Promise<void>;
   onClearWorkspace: () => void;
   onStatsRefresh: () => void;
+  onManageMcp?: () => void;
 }
 
 const selectClass =
@@ -63,6 +70,7 @@ export function ChatView({
   t,
   initialConversationId,
   workspacePickerRequest = 0,
+  initialInput,
   models,
   keyInventory,
   activeWorkspace,
@@ -70,6 +78,7 @@ export function ChatView({
   onAttachWorkspace,
   onClearWorkspace,
   onStatsRefresh,
+  onManageMcp,
 }: ChatViewProps) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationQuery, setConversationQuery] = useState("");
@@ -92,7 +101,14 @@ export function ChatView({
   // Live stdout/stderr of approved shell commands while they run, keyed by action id.
   const [liveOutput, setLiveOutput] = useState<Record<string, string>>({});
   const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(initialInput ?? "");
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  // MCP servers whose tools this chat may use (remembered across sessions).
+  const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
+  const [selectedMcp, setSelectedMcp] = useState<string[]>(loadMcpSelection);
+  const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [streamingTrace, setStreamingTrace] = useState<Array<{ step: number; tool: string; summary: string }>>([]);
   const [streamingPending, setStreamingPending] = useState<WorkspaceAction[]>([]);
@@ -112,12 +128,13 @@ export function ChatView({
     if (!convId) return;
     const selection = selectionRef.current;
     try {
-      const [wsRes, pcRes] = await Promise.all([
+      const [wsRes, pcRes, mcpRes] = await Promise.all([
         api.listWorkspaceActions(convId).catch(() => ({ actions: [] })),
         api.listComputerActions(convId).catch(() => ({ actions: [] })),
+        api.listMcpActions(convId).catch(() => ({ actions: [] })),
       ]);
       const next: Record<string, WorkspaceAction> = {};
-      for (const act of [...wsRes.actions, ...pcRes.actions]) {
+      for (const act of [...wsRes.actions, ...pcRes.actions, ...mcpRes.actions]) {
         next[act.id] = act;
       }
       if (selectionRef.current === selection) setActionsMap(next);
@@ -166,6 +183,81 @@ export function ChatView({
   useEffect(() => {
     if (workspacePickerRequest) setShowPathModal(true);
   }, [workspacePickerRequest]);
+
+  // Skills for the "/" command menu (project skills depend on the attached folder).
+  useEffect(() => {
+    let active = true;
+    api
+      .listSkills(activeWorkspace?.root ?? null)
+      .then((res) => {
+        if (active) setSkills(res.skills.filter((skill) => skill.enabled));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [activeWorkspace?.root]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listMcpServers()
+      .then((res) => {
+        if (active) setMcpServers(res.servers.filter((server) => !server.disabled && server.trusted));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [mcpMenuOpen]);
+
+  const activeMcp = selectedMcp.filter((name) => mcpServers.some((server) => server.name === name));
+
+  const toggleMcpServer = (name: string) => {
+    setSelectedMcp((prev) => {
+      const next = prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name];
+      try {
+        localStorage.setItem(MCP_SELECTION_KEY, JSON.stringify(next));
+      } catch {
+        // storage may be unavailable; the selection still applies to this session
+      }
+      return next;
+    });
+  };
+
+  const slashQuery = /^\/([a-z0-9-]*)$/i.exec(input)?.[1]?.toLowerCase() ?? null;
+  const slashItems = useMemo(() => {
+    if (slashQuery === null) return [];
+    const builtins: SlashItem[] = [
+      { name: "pc", title: t.chatComputer, description: t.slashPcDesc, hint: "<task>", builtin: true },
+      { name: "web", title: t.chatWeb, description: t.slashWebDesc, hint: "<task>", builtin: true },
+      { name: "image", title: "Image", description: t.slashImageDesc, hint: "<prompt>", builtin: true },
+    ];
+    const fromSkills: SlashItem[] = skills.map((skill) => ({
+      name: skill.name,
+      title: skillTitle(skill, t),
+      description: skillDescription(skill, t),
+      hint: skill.argument_hint,
+      mode: skill.mode,
+      builtin: false,
+    }));
+    const all = [...fromSkills, ...builtins];
+    const starts = all.filter((item) => item.name.startsWith(slashQuery));
+    const contains = all.filter((item) => !item.name.startsWith(slashQuery) && item.name.includes(slashQuery));
+    return [...starts, ...contains].slice(0, 12);
+  }, [slashQuery, skills, t]);
+  const slashOpen = slashItems.length > 0 && !slashDismissed && !sending;
+
+  useEffect(() => {
+    setSlashIndex(0);
+    if (slashQuery === null) setSlashDismissed(false);
+  }, [slashQuery]);
+
+  const pickSlash = (item: SlashItem) => {
+    setInput(`/${item.name} `);
+    setSlashDismissed(true);
+    textareaRef.current?.focus();
+  };
 
   // Follow new output only while the user is already at the bottom, and
   // scroll the message pane itself (never the whole page).
@@ -299,29 +391,32 @@ export function ChatView({
     }
   };
 
-  const isComputerAction = (actionId: string) => {
+  const actionScope = (actionId: string): "workspace" | "computer" | "mcp" => {
     const act = actionsMap[actionId];
-    return act?.scope === "computer" || actionId.startsWith("pc_");
+    if (act?.scope === "mcp" || actionId.startsWith("mcp_")) return "mcp";
+    if (act?.scope === "computer" || actionId.startsWith("pc_")) return "computer";
+    return "workspace";
   };
 
-  const handleApproveAction = async (actionId: string) => {
-    if (turnInFlight.current || approvalInFlight.current || !activeChat) return;
+  const handleApproveAction = async (proposed: WorkspaceAction) => {
+    if (turnInFlight.current || approvalInFlight.current || activeChat?.id !== proposed.conversation_id) return;
     approvalInFlight.current = true;
+    const actionId = proposed.id;
     const selection = selectionRef.current;
     const chatId = activeChat.id;
-    const computer = isComputerAction(actionId);
-    const proposed = actionsMap[actionId];
-    const isShell = proposed?.tool === "run_command" || proposed?.tool === "run_terminal";
+    const scope = actionScope(actionId);
+    const computer = scope === "computer";
+    const isShell = proposed.tool === "run_command" || proposed.tool === "run_terminal";
     setBusyActionId(actionId);
     setError(null);
+    if (scope === "mcp" || isShell) {
+      setActionsMap((prev) => ({ ...prev, [actionId]: { ...proposed, status: "running" } }));
+    }
 
     // Shell commands: show the card as running and stream stdout/stderr into it
     // while the (long-lived) approve request executes the command.
     let stream: { controller: AbortController; finished: Promise<void> } | null = null;
     if (isShell) {
-      setActionsMap((prev) =>
-        prev[actionId] ? { ...prev, [actionId]: { ...prev[actionId], status: "running" } } : prev
-      );
       setLiveOutput((prev) => ({ ...prev, [actionId]: "" }));
       const controller = new AbortController();
       const finished = api
@@ -347,15 +442,36 @@ export function ChatView({
 
     let updated: WorkspaceAction | null = null;
     try {
-      updated = computer ? await api.approveComputerAction(actionId) : await api.approveWorkspaceAction(actionId);
-      const result = updated;
-      setActionsMap((prev) => ({ ...prev, [result.id]: result }));
-      if (activeWorkspace?.root) {
-        void onAttachWorkspace(activeWorkspace.root).catch(() => undefined);
+      if (isShell) {
+        const approval = await api.approveTerminalAction(chatId, actionId);
+        updated = approval.action;
+        if (selectionRef.current === selection) {
+          const refreshed = await api.getChat(chatId);
+          if (selectionRef.current === selection) {
+            setActiveChat(refreshed);
+            setError(approval.continuation_error || null);
+          }
+        }
+        onStatsRefresh();
+      } else {
+        updated = scope === "mcp"
+          ? await api.approveMcpAction(actionId)
+          : computer
+          ? await api.approveComputerAction(actionId)
+          : await api.approveWorkspaceAction(actionId);
+      }
+      if (selectionRef.current === selection) {
+        const result = updated;
+        setActionsMap((prev) => ({ ...prev, [result.id]: result }));
+        if (activeWorkspace?.root) {
+          void onAttachWorkspace(activeWorkspace.root).catch(() => undefined);
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.approveActionFailed);
-      void loadActions(chatId);
+      if (selectionRef.current === selection) {
+        setError(err instanceof Error ? err.message : t.approveActionFailed);
+        void loadActions(chatId);
+      }
     } finally {
       if (stream) {
         // Let the last chunks arrive, then close the output stream.
@@ -368,10 +484,9 @@ export function ChatView({
       setBusyActionId(null);
     }
 
-    // Auto-continue the agent loop with the structured result. A cancelled or
-    // failed-to-run approval does not continue; the user can still press
-    // "Continue With Result" manually on the card.
+    // Studio already continued the terminal action before responding.
     if (
+      !isShell &&
       updated &&
       (updated.status === "executed" || updated.status === "failed") &&
       selection === selectionRef.current &&
@@ -385,7 +500,12 @@ export function ChatView({
     if (stoppingIds[actionId]) return;
     setStoppingIds((prev) => ({ ...prev, [actionId]: true }));
     try {
-      await (isComputerAction(actionId) ? api.cancelComputerAction(actionId) : api.cancelWorkspaceAction(actionId));
+      const scope = actionScope(actionId);
+      await (scope === "mcp"
+        ? api.cancelMcpAction(actionId)
+        : scope === "computer"
+        ? api.cancelComputerAction(actionId)
+        : api.cancelWorkspaceAction(actionId));
     } catch (err) {
       setStoppingIds((prev) => omitKey(prev, actionId));
       setError(err instanceof Error ? err.message : t.cancelActionFailed);
@@ -398,9 +518,13 @@ export function ChatView({
     setBusyActionId(actionId);
     setError(null);
     try {
-      const updated = isComputerAction(actionId)
-        ? await api.rejectComputerAction(actionId)
-        : await api.rejectWorkspaceAction(actionId);
+      const scope = actionScope(actionId);
+      const updated =
+        scope === "mcp"
+          ? await api.rejectMcpAction(actionId)
+          : scope === "computer"
+          ? await api.rejectComputerAction(actionId)
+          : await api.rejectWorkspaceAction(actionId);
       setActionsMap((prev) => ({ ...prev, [updated.id]: updated }));
     } catch (err) {
       setError(err instanceof Error ? err.message : t.rejectActionFailed);
@@ -507,6 +631,7 @@ export function ChatView({
           use_computer: useComputer,
           workspace_root: activeWorkspace?.root || null,
           allow_workspace_mutations: allowMutations,
+          mcp_servers: activeMcp.length ? activeMcp : undefined,
         },
         (ev) => {
           if (ev.type === "meta") {
@@ -934,7 +1059,7 @@ export function ChatView({
                   actionsMap={actionsMap}
                   actionsDisabled={sending || Boolean(busyActionId)}
                   resumedActions={resumedActions}
-                  onApprove={(id) => void handleApproveAction(id)}
+                  onApprove={(action) => void handleApproveAction(action)}
                   onReject={(id) => void handleRejectAction(id)}
                   onStop={(id) => void handleStopAction(id)}
                   liveOutput={liveOutput}
@@ -964,7 +1089,7 @@ export function ChatView({
                   actionsMap={actionsMap}
                   actionsDisabled={sending || Boolean(busyActionId)}
                   resumedActions={resumedActions}
-                  onApprove={(id) => void handleApproveAction(id)}
+                  onApprove={(action) => void handleApproveAction(action)}
                   onReject={(id) => void handleRejectAction(id)}
                   onStop={(id) => void handleStopAction(id)}
                   liveOutput={liveOutput}
@@ -1015,6 +1140,15 @@ export function ChatView({
               </div>
             )}
 
+            {slashOpen && (
+              <SlashMenu
+                t={t}
+                items={slashItems}
+                activeIndex={Math.min(slashIndex, slashItems.length - 1)}
+                onHover={setSlashIndex}
+                onPick={pickSlash}
+              />
+            )}
             <div className="chat-composer rounded-2xl border border-line-strong bg-surface shadow-lg shadow-black/25 transition-colors">
               <textarea
                 ref={textareaRef}
@@ -1024,6 +1158,24 @@ export function ChatView({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (slashOpen && !e.nativeEvent.isComposing) {
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      const step = e.key === "ArrowDown" ? 1 : -1;
+                      setSlashIndex((i) => (i + step + slashItems.length) % slashItems.length);
+                      return;
+                    }
+                    if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                      e.preventDefault();
+                      pickSlash(slashItems[Math.min(slashIndex, slashItems.length - 1)]);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setSlashDismissed(true);
+                      return;
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSend();
@@ -1061,6 +1213,15 @@ export function ChatView({
                     if (!useBrowser) setUseComputer(false);
                   }}
                   pressed
+                />
+                <McpPicker
+                  t={t}
+                  servers={mcpServers}
+                  selected={activeMcp}
+                  open={mcpMenuOpen}
+                  onOpenChange={setMcpMenuOpen}
+                  onToggle={toggleMcpServer}
+                  onManage={onManageMcp}
                 />
                 {sending ? (
                   <button
@@ -1153,6 +1314,115 @@ export function ChatView({
 
 /* ====================================================================== */
 
+const MCP_SELECTION_KEY = "smartcore.chat.mcpServers";
+
+function loadMcpSelection(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MCP_SELECTION_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function McpPicker({
+  t,
+  servers,
+  selected,
+  open,
+  onOpenChange,
+  onToggle,
+  onManage,
+}: {
+  t: Record<string, string>;
+  servers: McpServerStatus[];
+  selected: string[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onToggle: (name: string) => void;
+  onManage?: () => void;
+}) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onOpenChange(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onOpenChange]);
+
+  return (
+    <div className="relative">
+      <ToolChip
+        active={selected.length > 0}
+        icon={<PlugZap className="h-3.5 w-3.5" />}
+        label={t.mcpPickerHint}
+        text={selected.length ? `MCP · ${selected.length}` : "MCP"}
+        onClick={() => onOpenChange(!open)}
+      />
+      {open && (
+        <>
+          <div className="fixed inset-0 z-30" aria-hidden="true" onClick={() => onOpenChange(false)} />
+          <div
+            role="menu"
+            className="absolute bottom-full start-0 z-40 mb-2 w-72 rounded-xl border border-line-strong bg-surface p-2 shadow-xl shadow-black/30"
+          >
+            <div className="px-2 pb-1.5 pt-1">
+              <div className="text-xs font-semibold text-fg">{t.mcpPickerLabel}</div>
+              <div className="text-[11px] text-fg-subtle">{t.mcpPickerHint}</div>
+            </div>
+            {servers.length === 0 ? (
+              <p className="px-2 py-2 text-xs text-fg-muted">{t.mcpPickerEmpty}</p>
+            ) : (
+              <div className="max-h-64 overflow-y-auto">
+                {servers.map((server) => (
+                  <label
+                    key={server.name}
+                    role="menuitemcheckbox"
+                    aria-checked={selected.includes(server.name)}
+                    className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-surface-2"
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={selected.includes(server.name)}
+                      onChange={() => onToggle(server.name)}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span dir="ltr" className="block truncate font-mono font-medium text-fg">
+                        {server.name}
+                      </span>
+                      {(server.description || server.tools.length > 0) && (
+                        <span dir="auto" className="block truncate text-[11px] text-fg-subtle">
+                          {server.description || `${server.tools.length} ${t.mcpTools}`}
+                        </span>
+                      )}
+                    </span>
+                    {server.status === "error" && <span className="h-2 w-2 shrink-0 rounded-full bg-danger" />}
+                    {server.status === "connected" && <span className="h-2 w-2 shrink-0 rounded-full bg-success" />}
+                  </label>
+                ))}
+              </div>
+            )}
+            {onManage && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false);
+                  onManage();
+                }}
+                className="mt-1 w-full rounded-lg border-t border-line px-2 pt-2 text-start text-xs text-accent hover:underline"
+              >
+                {t.mcpPickerManage}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function ToolChip({
   active,
   icon,
@@ -1240,7 +1510,7 @@ function Message({
   actionsMap: Record<string, WorkspaceAction>;
   actionsDisabled: boolean;
   resumedActions: ReadonlySet<string | undefined>;
-  onApprove: (id: string) => void;
+  onApprove: (action: WorkspaceAction) => void;
   onReject: (id: string) => void;
   onStop: (id: string) => void;
   liveOutput: Record<string, string>;
@@ -1263,8 +1533,16 @@ function Message({
   };
 
   if (message.role === "user") {
+    const skillName = message.meta?.skill;
     return (
-      <div className="flex justify-end">
+      <div className="flex flex-col items-end gap-1">
+        {skillName && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-fg-subtle">
+            <Sparkles className="h-3 w-3 text-accent" aria-hidden="true" />
+            {t.skillUsedBadge}
+            <code dir="ltr" className="font-mono">/{skillName}</code>
+          </span>
+        )}
         <div dir="auto" className="chat-user-bubble max-w-[90%] whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-[15px] leading-relaxed text-fg sm:max-w-[82%]">
           {message.content}
         </div>
@@ -1424,7 +1702,7 @@ function ActionCard({
   t: Record<string, string>;
   busy: boolean;
   resumed: boolean;
-  onApprove: (id: string) => void;
+  onApprove: (action: WorkspaceAction) => void;
   onReject: (id: string) => void;
   onStop: (id: string) => void;
   liveText?: string;
@@ -1433,7 +1711,9 @@ function ActionCard({
 }) {
   const pending = act.status === "pending";
   const isShell = act.tool === "run_command" || act.tool === "run_terminal";
-  const runningShell = isShell && act.status === "running";
+  const isMcp = act.tool === "mcp_call";
+  const mcpLabel = isMcp ? `${String(act.args.server ?? "")} › ${String(act.args.name ?? "")}` : "";
+  const runningShell = (isShell || isMcp) && act.status === "running";
   const finished = act.status === "executed" || act.status === "failed" || act.status === "cancelled";
   const statusBadge =
     act.status === "executed" ? (
@@ -1459,17 +1739,19 @@ function ActionCard({
       <div className={`flex flex-wrap items-center gap-2 px-3 py-2 text-xs ${pending ? "bg-warning/[0.06]" : ""}`}>
         {isShell ? (
           <Terminal className={`h-3.5 w-3.5 ${pending ? "text-warning" : "text-fg-subtle"}`} />
+        ) : isMcp ? (
+          <PlugZap className={`h-3.5 w-3.5 ${pending ? "text-warning" : "text-fg-subtle"}`} />
         ) : (
           <ShieldAlert className={`h-3.5 w-3.5 ${pending ? "text-warning" : "text-fg-subtle"}`} />
         )}
         <span className={`font-medium ${pending ? "text-warning" : "text-fg"}`}>
-          {pending ? t.pendingApprovalTitle : act.tool}
+          {pending ? t.pendingApprovalTitle : isMcp ? t.mcpActionTitle : act.tool}
         </span>
         <span className="ms-auto flex items-center gap-1.5">
           {act.risk_level === "high" && <Badge tone="danger">{t.highRiskBadge}</Badge>}
           {pending ? (
             <code dir="ltr" className="font-mono text-[11px] text-fg-subtle">
-              {act.tool}
+              {isMcp ? mcpLabel : act.tool}
             </code>
           ) : (
             statusBadge
@@ -1482,7 +1764,7 @@ function ActionCard({
 
       {pending ? (
         <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2.5">
-          <Button size="sm" variant="primary" onClick={() => onApprove(act.id)} disabled={busy} icon={<Check className="h-3.5 w-3.5" />}>
+          <Button size="sm" variant="primary" onClick={() => onApprove(act)} disabled={busy} icon={<Check className="h-3.5 w-3.5" />}>
             {t.approveActionBtn}
           </Button>
           <Button size="sm" variant="secondary" onClick={() => onReject(act.id)} disabled={busy}>
@@ -1493,7 +1775,7 @@ function ActionCard({
         <div className="border-t border-line">
           <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-fg-subtle">
             <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" aria-hidden="true" />
-            <span>{t.commandLiveOutput}</span>
+            <span>{isMcp ? `${t.actionRunning} · ${mcpLabel}` : t.commandLiveOutput}</span>
             <Button
               size="sm"
               variant="secondary"
@@ -1512,8 +1794,8 @@ function ActionCard({
           <div className="border-t border-line">
             {(act.output || act.error) && (
               <pre
-                dir="ltr"
-                className={`max-h-40 overflow-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed ${act.error && !act.output ? "text-danger" : "text-fg-muted"}`}
+                dir={isMcp ? "auto" : "ltr"}
+                className={`max-h-40 overflow-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed ${isMcp ? "whitespace-pre-wrap break-words" : ""} ${act.error && !act.output ? "text-danger" : "text-fg-muted"}`}
               >
                 {act.output || act.error}
               </pre>
@@ -1557,5 +1839,71 @@ function LiveCommandOutput({ text, placeholder }: { text: string; placeholder: s
     >
       {text || <span className="text-fg-subtle">{placeholder}</span>}
     </pre>
+  );
+}
+
+interface SlashItem {
+  name: string;
+  title: string;
+  description: string;
+  hint: string;
+  mode?: SkillMode | null;
+  builtin: boolean;
+}
+
+function SlashMenu({
+  t,
+  items,
+  activeIndex,
+  onHover,
+  onPick,
+}: {
+  t: Record<string, string>;
+  items: SlashItem[];
+  activeIndex: number;
+  onHover: (index: number) => void;
+  onPick: (item: SlashItem) => void;
+}) {
+  const listRef = useRef<HTMLUListElement | null>(null);
+  useEffect(() => {
+    listRef.current?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
+  return (
+    <div className="absolute inset-x-4 bottom-full z-20 mb-2 overflow-hidden rounded-xl border border-line-strong bg-surface shadow-xl shadow-black/30 sm:inset-x-6">
+      <ul ref={listRef} role="listbox" aria-label="Slash commands" className="max-h-72 overflow-auto py-1">
+        {items.map((item, index) => (
+          <li
+            key={item.name}
+            data-index={index}
+            role="option"
+            aria-selected={index === activeIndex}
+            onMouseEnter={() => onHover(index)}
+            onMouseDown={(e) => {
+              // Keep focus in the composer.
+              e.preventDefault();
+              onPick(item);
+            }}
+            className={`flex cursor-pointer items-start gap-3 px-3 py-2 ${index === activeIndex ? "bg-surface-2" : ""}`}
+          >
+            <code dir="ltr" className="mt-0.5 shrink-0 font-mono text-[13px] font-semibold text-fg">
+              /{item.name}
+            </code>
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg">
+                {item.title !== item.name && item.title}
+                {!item.builtin && <span className="text-[10.5px] text-fg-subtle">· {modeLabel(item.mode ?? null, t)}</span>}
+                {item.hint && (
+                  <span dir="auto" className="text-[11px] text-fg-subtle">
+                    {item.hint}
+                  </span>
+                )}
+              </span>
+              <span className="line-clamp-1 text-[11.5px] text-fg-muted">{item.description}</span>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <div className="border-t border-line px-3 py-1.5 text-[10.5px] text-fg-subtle">{t.slashMenuHint}</div>
+    </div>
   );
 }

@@ -1,13 +1,21 @@
-# SmartCore LLM Proxy
+# SmartCore Studio وبوابة LLM
 
-[![CI](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml)
+[![CI](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-بوابة محلية متوافقة مع OpenAI توحّد الوصول إلى نماذج الذكاء الاصطناعي عبر LiteLLM، وتوزع الأحمال على مفاتيح متعددة، وتعيد المحاولة عند الأخطاء المؤقتة، ثم تنتقل تلقائيًا من Gemini إلى DeepSeek (أو باقات أخرى جاهزة) من دون تغيير إعدادات التطبيق.
+**SmartCore Studio** مساحة عمل ثنائية اللغة للمحادثات والمشاريع المحلية وأتمتة المتصفح. توجّه البوابة المحلية المتوافقة مع OpenAI الطلبات عبر LiteLLM، وتوزّعها على مفاتيح متعددة، وتعيد المحاولة عند الأعطال المؤقتة، وتدعم الانتقال إلى مزوّد بديل.
 
 > [English documentation](README.md)
+
+## تنزيل SmartCore Studio لويندوز
+
+**[نزّل ملف التثبيت لويندوز x64 مباشرةً](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest/download/SmartCore-Studio-Setup-x64.exe)** · [ملاحظات الإصدار وبصمة SHA-256](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest)
+
+شغّل ملف التثبيت وافتح **SmartCore Studio** من قائمة Start. يضم المثبّت واجهة سطح المكتب والخادم المحلي وملفات إضافة المتصفح. لتحديث تثبيت موجود، أغلق Studio من قائمة الأيقونة في منطقة الإشعارات وشغّل المثبّت على نفس مسار التثبيت. يحتفظ Studio بالمحادثات والإعدادات في مجلد بيانات المستخدم.
+
+اضبط مزوّد نماذج من **خزنة المفاتيح**، أو اربط محادثة متصفح موجودة من **جسر الشات والإضافة**.
 
 ## مخطط عمل البوابة (Architecture)
 
@@ -49,8 +57,8 @@ flowchart LR
 ### 1. التثبيت
 
 ```bash
-git clone https://github.com/aaserag1/SmartCore-LLM-Proxy.git
-cd SmartCore-LLM-Proxy
+git clone https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent.git
+cd SmartCore-Studio-Workspace-Agent
 python -m venv .venv
 ```
 
@@ -119,30 +127,35 @@ python scripts/start_proxy.py --allow-partial-providers
 
 العنوان الافتراضي للبوابة هو `http://127.0.0.1:4000/v1`.
 
-### واجهة SmartCore Studio (تطبيق سطح مكتب + لوحة تحكم + شات)
+### مزايا SmartCore Studio
 
-تضيف واجهة **SmartCore Studio** تطبيقًا متكاملًا ثنائي اللغة (عربي RTL / إنجليزي LTR) يحتوي على لوحة تحكم، خزنة مفاتيح، شات ذكي مع تبديل الموديل والمفتاح من الداخل، التكاملات، والتشخيص:
+- واجهة عربية من اليمين لليسار وإنجليزية من اليسار لليمين، مع سجل محادثات ومستكشف مشاريع محلية وخزنة مفاتيح وأدوات تشخيص.
+- اربط مجلد مشروع بالشات لفحص الملفات وتعديلها وتشغيل أوامر الطرفية بعد الموافقة. عند الموافقة على أمر طرفية، يرجع كود الخروج ومخرجات `stdout` و`stderr` إلى المحادثة تلقائيًا.
+- استخدم **Skills** لتشغيل خطوات عمل قابلة لإعادة الاستخدام من الشات. أضف ملف `SKILL.md` داخل `.smartcore/skills/<name>/` في المشروع المربوط لمشاركة مهارة خاصة بالمشروع.
+- أضف خوادم **MCP** وافحصها من **التكاملات والفحص**. يدعم Studio الخوادم المحلية عبر stdio وخوادم HTTP/SSE، ويطلب موافقتك عند تشغيل أداة تتطلبها.
+- استخدم لقطات الشاشة كمرفقات صور مع نماذج الرؤية ومواقع الشات المتوافقة مع الجسر. يتضمن Studio وكيل متصفح عبر Playwright وأدوات للصور والفيديو.
 
-```bash
-# 1. بناء واجهة React
-cd app
-npm install
-npm run build
+### ربط محادثة من المتصفح
 
-# 2أ. التشغيل في المتصفح عبر الخادم المحلي
-cd ..
+1. افتح **جسر الشات والإضافة** في Studio وافتح مجلد الإضافة المرفق مع التطبيق.
+2. افتح صفحة الإضافات في Chrome أو Edge، وفعّل **Developer mode**، ثم اختر **Load unpacked** وحدّد المجلد الذي فتحه Studio.
+3. افتح اللوحة الجانبية لإضافة SmartCore، وانسخ إليها **رابط Studio** و**توكن الربط المحلي** من Studio، ثم اضغط **حفظ والاتصال**.
+4. افتح محادثة مسجّل الدخول إليها، مثل Gemini، واختر **جسر الشات المفتوح** في اللوحة الجانبية واربط التبويب. اختر التبويب المربوط كموديل في شات Studio.
+
+### تشغيل أو بناء Studio من الكود المصدري
+
+من المجلد الرئيسي للمستودع، ابنِ الواجهة ثم اختر أمر تشغيل المتصفح أو تطبيق سطح المكتب.
+
+```powershell
+npm --prefix app ci
+npm --prefix app run build
 python scripts/studio_api.py --open
 
-# 2ب. أو تشغيل تطبيق سطح المكتب (Electron)
-cd desktop
-npm install
-npm start
-
-# 3. بناء ملف تثبيت مستقل لويندوز (.exe Installer + Portable)
-.\desktop\build-win.ps1
+npm --prefix desktop ci
+npm --prefix desktop start
 ```
 
-تتضمن المنصة الآن جميع المزايا (المراحل 1–4): لوحة تحكم حديثة بنظام Command Center (رسوم دائرية للكفاءة، تحليلات مجموعات النماذج، وسجل ملوّن قابل للبحث)، خزنة المفاتيح، الشات الذكي مع إرفاق وقراءة والعمل على فولدر محلي من الجهاز (بأدوات البحث والقراءة والتعديلات والأوامر بموافقتك الصريحة)، الإضافة السريعة المدمجة داخل التطبيق وتنزيل حزمة المتصفح (`extension.zip`)، التكاملات، وكيل المتصفح `Playwright`، جسر شات الويب وإضافة المتصفح [`extension/`](extension/manifest.json)، واستوديو الصور والفيديو بنظام BYOK.
+شغّل `.\desktop\build-win.ps1` من PowerShell لبناء ملف التثبيت ونسخة Windows المحمولة من الكود المصدري.
 
 ### 4. الباقات الجاهزة (Presets) وتعدد المفاتيح
 

@@ -46,6 +46,7 @@ function resolvePaths() {
           ? path.join(repoRoot, ".venv", "Scripts", "python.exe")
           : path.join(repoRoot, ".venv", "bin", "python"),
       extensionDir: path.join(repoRoot, "extension"),
+      skillsDir: path.join(repoRoot, "skills"),
       bundledExe: null,
     };
   }
@@ -79,6 +80,7 @@ function resolvePaths() {
     templateEnv,
     venvPython: null,
     extensionDir: path.join(resDir, "extension"),
+    skillsDir: path.join(resDir, "backend", "skills"),
     bundledExe,
   };
 }
@@ -168,6 +170,7 @@ async function startBackend() {
     PYTHONUNBUFFERED: "1",
     SMARTCORE_DIST_DIR: paths.distDir,
     SMARTCORE_EXTENSION_DIR: paths.extensionDir,
+    SMARTCORE_SKILLS_DIR: paths.skillsDir,
     SMARTCORE_STUDIO_PORT: String(port),
     NO_PROXY: `127.0.0.1,localhost,${process.env.NO_PROXY || ""}`.replace(/,$/, ""),
   };

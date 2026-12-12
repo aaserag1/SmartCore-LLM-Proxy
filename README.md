@@ -1,13 +1,21 @@
-# SmartCore LLM Proxy
+# SmartCore Studio & LLM Proxy
 
-[![CI](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/aaserag1/SmartCore-LLM-Proxy/actions/workflows/ci.yml)
+[![CI](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-An OpenAI-compatible local gateway that routes LLM requests through LiteLLM, balances traffic across multi-key pools, retries transient failures, and falls back from Gemini to DeepSeek (or other presets) without changing your application's API integration.
+SmartCore Studio is a bilingual desktop AI workspace for chat, local projects, and browser automation. Its OpenAI-compatible gateway routes requests through LiteLLM, balances traffic across multiple API keys, retries transient failures, and supports provider fallbacks.
 
 > اقرأ [الدليل العربي](READMEar.md).
+
+## Download SmartCore Studio for Windows
+
+**[Download the Windows x64 installer](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest/download/SmartCore-Studio-Setup-x64.exe)** · [Release notes and SHA-256 checksum](https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent/releases/latest)
+
+Run the installer and open **SmartCore Studio** from Start. The installer includes the desktop UI, local backend, and browser extension files. To upgrade an existing installation, quit Studio from its system tray menu and run the installer in the existing installation location. Studio keeps conversations and settings in its user data folder.
+
+Configure an API provider in **Key Vault**, or connect an existing browser chat through **Web Bridge & Extension**.
 
 ## Architecture & Routing Flow
 
@@ -49,8 +57,8 @@ SmartCore improves resilience, but it cannot guarantee uptime: availability stil
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/aaserag1/SmartCore-LLM-Proxy.git
-cd SmartCore-LLM-Proxy
+git clone https://github.com/aaserag1/SmartCore-Studio-Workspace-Agent.git
+cd SmartCore-Studio-Workspace-Agent
 python -m venv .venv
 ```
 
@@ -119,30 +127,35 @@ Platform shortcuts are also available:
 
 The default endpoint is `http://127.0.0.1:4000/v1`.
 
-### SmartCore Studio (Desktop App & Dashboard)
+### SmartCore Studio features
 
-SmartCore Studio adds a full bilingual (Arabic RTL / English LTR) dashboard, Key Vault, built-in multi-model chat with live provider/key switching, client integrations, and local diagnostics:
+- Work in an Arabic RTL or English LTR interface with chat history, local project browsing, Key Vault, and diagnostics.
+- Attach a project folder to chat for file inspection, approved edits, and terminal commands. Approving a terminal command also sends its exit status, `stdout`, and `stderr` back to the conversation automatically.
+- Use **Skills** to run reusable workflows from chat. Add a `SKILL.md` under `.smartcore/skills/<name>/` in an attached project to share a project skill.
+- Add and inspect **MCP** servers in **Integrations & Doctor**. Studio supports local stdio servers and HTTP/SSE transports, and asks for approval when a tool requires it.
+- Use screenshots as image attachments with compatible vision models and supported Web Bridge adapters. Studio also includes a Playwright browser agent and image and video tools.
 
-```bash
-# 1. Build the React UI
-cd app
-npm install
-npm run build
+### Connect a browser chat
 
-# 2A. Run in your browser via the Studio backend
-cd ..
+1. In Studio, open **Web Bridge & Extension** and open the bundled extension folder.
+2. In Chrome or Edge, open the browser's Extensions page, enable **Developer mode**, and select **Load unpacked**. Choose the folder from Studio.
+3. Open the SmartCore side panel. Copy the **Studio / Side Panel URL** and **Local Pairing Token** from Studio into the extension and select **Save & Connect**.
+4. Open a signed-in chat such as Gemini, select **Web Bridge** in the side panel, and attach the tab. Select the attached tab as the model in Studio chat.
+
+### Run or build Studio from source
+
+From the repository root, build the UI and launch Studio. Use either launch command.
+
+```powershell
+npm --prefix app ci
+npm --prefix app run build
 python scripts/studio_api.py --open
 
-# 2B. Or launch the Electron Desktop App (with system tray)
-cd desktop
-npm install
-npm start
-
-# 3. Build a standalone Windows installer (.exe) and portable binary
-.\desktop\build-win.ps1
+npm --prefix desktop ci
+npm --prefix desktop start
 ```
 
-Phase 1-4 ship together: Glass Bento Command Center Dashboard (SVG reliability charts, model-group analytics, searchable color telemetry), Key Vault, Multi-Model Chat (`/web` & `/image` commands + Local Workspace Folder Explorer & human-approved file edits/commands), In-App Quick Extension Add-on Drawer (`extension.zip` + Desktop folder opener), Integrations, Playwright Browser Agent, Web Chat Bridge & Chrome/Edge Side Panel Extension (`extension/`), Image Studio (BYOK), and Video Studio (BYOK).
+Run `.\desktop\build-win.ps1` from PowerShell to build the Windows installer and portable executable from source.
 
 ### 4. Routing presets & multi-key pooling
 

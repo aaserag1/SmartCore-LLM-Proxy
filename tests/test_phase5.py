@@ -5,6 +5,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -190,9 +191,9 @@ class StudioApiComputerUseTests(unittest.TestCase):
         call_count = {"n": 0}
         requests = []
         py_cmd = (
-            f'& "{sys.executable}" -c "print(40+2)"'
+            f'& "{sys.executable}" -c "import sys; print(40+2); print(8*9, file=sys.stderr)"'
             if sys.platform == "win32"
-            else f'"{sys.executable}" -c "print(40+2)"'
+            else f'"{sys.executable}" -c "import sys; print(40+2); print(8*9, file=sys.stderr)"'
         )
 
         class MockComputerLLM(BaseHTTPRequestHandler):
@@ -253,7 +254,15 @@ general_settings:
                     encoding="utf-8",
                 )
 
-                with patch.dict("os.environ", {"GEMINI_API_KEY": "fake-key"}, clear=True):
+                # PowerShell on Windows requires OS environment values to load its runtime.
+                test_env = {
+                    key: value for key, value in os.environ.items()
+                    if key.upper() in {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT",
+                                       "TEMP", "TMP", "SYSTEMDRIVE", "PROGRAMFILES",
+                                       "USERPROFILE", "LOCALAPPDATA", "APPDATA"}
+                }
+                test_env["GEMINI_API_KEY"] = "fake-key"
+                with patch.dict("os.environ", test_env, clear=True):
                     app = studio_api.create_app(
                         project_root=root,
                         config_path=cfg,
@@ -311,25 +320,38 @@ general_settings:
                         self.assertEqual(pending[0]["scope"], "computer")
                         self.assertEqual(pending[0]["status"], "pending")
 
-                        # Approve -> runs Python command and captures output 42
-                        app_res = client.post(f"/api/computer/actions/{pending[0]['id']}/approve")
-                        self.assertEqual(app_res.status_code, 200, app_res.text)
-                        self.assertEqual(app_res.json()["status"], "executed")
-                        self.assertIn("42", app_res.json()["output"])
-
                         action_id = pending[0]["id"]
                         other = client.post("/api/chats", json={"title": "Other chat"}).json()
+                        self.assertEqual(
+                            client.post(f"/api/chats/{other['id']}/terminal-actions/{action_id}/approve").status_code,
+                            404,
+                        )
                         self.assertEqual(client.post(f"/api/chats/{other['id']}/messages", json={
                             "content": "", "resume_action_id": action_id, "stream": False,
                         }).status_code, 404)
-                        resume = {"content": "", "resume_action_id": action_id, "stream": False}
-                        resumed = client.post(f"/api/chats/{chat['id']}/messages", json=resume)
-                        self.assertEqual(resumed.status_code, 200, resumed.text)
-                        self.assertEqual(resumed.json()["assistant_message"]["content"], "Done.")
+
+                        # A single approval runs the command and saves its follow-up reply.
+                        approve_path = f"/api/chats/{chat['id']}/terminal-actions/{action_id}/approve"
+                        approved = client.post(approve_path)
+                        self.assertEqual(approved.status_code, 200, approved.text)
+                        self.assertEqual(approved.json()["continuation_error"], "")
+                        action = approved.json()["action"]
+                        self.assertEqual(action["status"], "executed")
+                        output = action["output"].replace("\r\n", "\n")
+                        self.assertIn("[exit=0 |", output)
+                        self.assertIn("\n42\n", output)
+                        self.assertIn("[stderr]\n72", output)
+                        reply = client.get(f"/api/chats/{chat['id']}").json()["messages"][-1]
+                        self.assertEqual(reply["content"], "Done.")
+                        self.assertEqual(reply["meta"]["resumed_action_id"], action_id)
                         model_input = requests[-1]["messages"][-1]["content"]
                         self.assertIn("Check PC info and run python 40+2", model_input)
                         self.assertIn('"status": "executed"', model_input)
                         self.assertIn("42", model_input)
+                        self.assertIn("[stderr]", model_input)
+                        self.assertIn("72", model_input)
+                        self.assertEqual(client.post(approve_path).status_code, 409)
+                        resume = {"content": "", "resume_action_id": action_id, "stream": False}
                         self.assertEqual(client.post(f"/api/chats/{chat['id']}/messages", json=resume).status_code, 409)
                         self.assertEqual(call_count["n"], 3)
 

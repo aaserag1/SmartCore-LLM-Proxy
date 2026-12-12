@@ -33,6 +33,10 @@
         "to": "backend/scripts"
       },
       {
+        "from": "../skills",
+        "to": "backend/skills"
+      },
+      {
         "from": "../config.yaml",
         "to": "backend/config.yaml"
       },

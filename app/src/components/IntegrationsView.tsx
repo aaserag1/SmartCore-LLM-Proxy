@@ -3,6 +3,7 @@ import { Check, Copy, Plug, Stethoscope } from "lucide-react";
 import { api } from "../api";
 import type { DoctorResponse, IntegrationsResponse } from "../types";
 import { Panel, PanelHeader } from "./ui";
+import { McpServersPanel } from "./McpServersPanel";
 
 interface IntegrationsViewProps {
   t: Record<string, string>;
@@ -31,6 +32,8 @@ export function IntegrationsView({ t, integrations }: IntegrationsViewProps) {
 
   return (
     <div className="space-y-6">
+      <McpServersPanel t={t} />
+
       <Panel className="space-y-4 p-5 sm:p-6">
         <PanelHeader
           icon={Stethoscope}

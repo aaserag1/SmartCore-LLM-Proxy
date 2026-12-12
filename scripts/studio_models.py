@@ -67,6 +67,7 @@ class ChatMessageBody(BaseModel):
     use_computer: bool = False
     workspace_root: str | None = None
     allow_workspace_mutations: bool = True
+    mcp_servers: list[str] | None = Field(default=None, max_length=12)
 
 
 class BrowserNavigateBody(BaseModel):
@@ -162,6 +163,20 @@ class WorkspaceOpenBody(BaseModel):
     path: str
 
 
+class SkillSaveBody(BaseModel):
+    description: str
+    body: str
+    mode: str | None = None
+    allow_mutations: bool | None = None
+    argument_hint: str = ""
+    title_ar: str = ""
+    description_ar: str = ""
+
+
+class SkillEnabledBody(BaseModel):
+    enabled: bool
+
+
 class ComputerTerminalBody(BaseModel):
     command: str
     cwd: str | None = None
@@ -185,3 +200,24 @@ class ComputerMouseBody(BaseModel):
 class ComputerKeyboardBody(BaseModel):
     text: str | None = None
     keys: str | None = None
+
+
+class McpServerSaveBody(BaseModel):
+    config: dict[str, Any]
+    previous_name: str | None = None
+
+
+class McpImportBody(BaseModel):
+    json_text: str = Field(max_length=200_000)
+
+
+class McpEnabledBody(BaseModel):
+    enabled: bool
+
+
+class McpAlwaysAllowBody(BaseModel):
+    allow: bool
+
+
+class McpToolCallBody(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)

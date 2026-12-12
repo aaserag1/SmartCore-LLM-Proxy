@@ -15,12 +15,19 @@ import type {
   HealthResponse,
   IntegrationsResponse,
   KeyInventoryResponse,
+  McpServerConfigPayload,
+  McpServerStatus,
+  McpServersResponse,
+  McpToolCallResult,
   MediaAsset,
   PresetItem,
   StatsResponse,
   StudioSettings,
   WorkspaceAction,
   ActionOutputEvent,
+  SkillDetail,
+  SkillSavePayload,
+  SkillSummary,
   WorkspaceFileReadResponse,
   WorkspaceRecentFolder,
   WorkspaceTreeResponse,
@@ -208,6 +215,11 @@ export const api = {
   getChat: (id: string) => requestJson<ConversationDetail>(`/api/chats/${id}`),
   deleteChat: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/chats/${id}`, { method: "DELETE" }),
+  approveTerminalAction: (chatId: string, actionId: string) =>
+    requestJson<{ action: WorkspaceAction; continuation_error: string }>(
+      `/api/chats/${encodeURIComponent(chatId)}/terminal-actions/${encodeURIComponent(actionId)}/approve`,
+      { method: "POST" }
+    ),
 
   async streamMessage(
     chatId: string,
@@ -222,6 +234,7 @@ export const api = {
       use_computer?: boolean;
       workspace_root?: string | null;
       allow_workspace_mutations?: boolean;
+      mcp_servers?: string[];
     },
     onEvent: (ev: Record<string, unknown>) => void,
     signal?: AbortSignal
@@ -419,6 +432,73 @@ export const api = {
       `/api/workspace/actions/${encodeURIComponent(actionId)}/reject`,
       { method: "POST" }
     ),
+
+  listMcpServers: () => requestJson<McpServersResponse>("/api/mcp/servers"),
+  saveMcpServer: (name: string, config: McpServerConfigPayload, previousName?: string | null) =>
+    requestJson<McpServerStatus>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify({ config, previous_name: previousName ?? null }),
+    }),
+  deleteMcpServer: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  importMcpServers: (jsonText: string) =>
+    requestJson<{ imported: string[]; errors: Record<string, string> }>("/api/mcp/import", {
+      method: "POST",
+      body: JSON.stringify({ json_text: jsonText }),
+    }),
+  setMcpServerEnabled: (name: string, enabled: boolean) =>
+    requestJson<McpServerStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/enabled`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  trustMcpServer: (name: string) =>
+    requestJson<McpServerStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/trust`, { method: "POST" }),
+  connectMcpServer: (name: string) =>
+    requestJson<McpServerStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/connect`, { method: "POST" }),
+  disconnectMcpServer: (name: string) =>
+    requestJson<McpServerStatus>(`/api/mcp/servers/${encodeURIComponent(name)}/disconnect`, { method: "POST" }),
+  setMcpToolAlwaysAllow: (name: string, tool: string, allow: boolean) =>
+    requestJson<McpServerStatus>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/tools/${encodeURIComponent(tool)}/always-allow`,
+      { method: "POST", body: JSON.stringify({ allow }) }
+    ),
+  callMcpTool: (name: string, tool: string, args: Record<string, unknown>) =>
+    requestJson<McpToolCallResult>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/tools/${encodeURIComponent(tool)}/call`,
+      { method: "POST", body: JSON.stringify({ arguments: args }) }
+    ),
+  listMcpActions: (conversationId?: string) =>
+    requestJson<{ actions: WorkspaceAction[] }>(
+      conversationId ? `/api/mcp/actions?conversation_id=${encodeURIComponent(conversationId)}` : "/api/mcp/actions"
+    ),
+  approveMcpAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(`/api/mcp/actions/${encodeURIComponent(actionId)}/approve`, { method: "POST" }),
+  rejectMcpAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(`/api/mcp/actions/${encodeURIComponent(actionId)}/reject`, { method: "POST" }),
+  cancelMcpAction: (actionId: string) =>
+    requestJson<WorkspaceAction>(`/api/mcp/actions/${encodeURIComponent(actionId)}/cancel`, { method: "POST" }),
+
+  listSkills: (workspaceRoot?: string | null) =>
+    requestJson<{ skills: SkillSummary[]; errors: Array<{ path: string; error: string }> }>(
+      workspaceRoot ? `/api/skills?workspace_root=${encodeURIComponent(workspaceRoot)}` : "/api/skills"
+    ),
+  getSkill: (name: string, workspaceRoot?: string | null) =>
+    requestJson<SkillDetail>(
+      `/api/skills/${encodeURIComponent(name)}` +
+        (workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : "")
+    ),
+  saveSkill: (name: string, payload: SkillSavePayload) =>
+    requestJson<SkillDetail>(`/api/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteSkill: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  setSkillEnabled: (name: string, enabled: boolean) =>
+    requestJson<{ name: string; enabled: boolean }>(`/api/skills/${encodeURIComponent(name)}/enabled`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
 
   computerStatus: () => requestJson<ComputerStatusResponse>("/api/computer/status"),
   computerDir: (path?: string) =>

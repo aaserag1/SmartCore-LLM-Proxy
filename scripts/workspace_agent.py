@@ -19,6 +19,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from command_runner import cancel_run, run_command_blocking  # noqa: E402
+from skills import SkillRegistry, skills_catalog_prompt, use_skill_observation  # noqa: E402
+from mcp_agent import McpTurnContext, mcp_observation_message, run_mcp_decision  # noqa: E402
 from agent_protocol import (  # noqa: E402
     TOOL_JSON_FORMAT_RULE, ChatInputMessage, WORKSPACE_EDIT_TOOLS, WORKSPACE_READ_TOOLS, describe_tools,
     parse_tool_json,
@@ -598,7 +600,9 @@ class WorkspaceManager:
 
 
 def _parse_workspace_tool_json(raw_text: str) -> dict[str, Any]:
-    return parse_tool_json(raw_text, allowed=(*WORKSPACE_READ_TOOLS, *WORKSPACE_EDIT_TOOLS, "run_command", "done"))
+    return parse_tool_json(
+        raw_text, allowed=(*WORKSPACE_READ_TOOLS, *WORKSPACE_EDIT_TOOLS, "run_command", "use_skill", "mcp", "done")
+    )
 
 
 def _extract_mentioned_files(root: Path, prompt_text: str) -> list[dict[str, Any]]:
@@ -625,13 +629,18 @@ async def run_workspace_chat_turn(
     allow_mutations: bool,
     llm_runner: Callable[[list[ChatInputMessage]], AsyncIterator[dict[str, Any]]],
     max_steps: int = 12,
+    skill_registry: SkillRegistry | None = None,
+    mcp: McpTurnContext | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run a bounded read/search workspace tool loop, pausing for approval on edits/commands."""
     tree_snapshot = list_workspace_tree(workspace_root, max_entries=120, max_depth=3)
     user_latest = history[-1]["content"] if history else ""
     mentioned = _extract_mentioned_files(workspace_root, user_latest)
 
-    tools_desc = "Available read tools:\n" + describe_tools(*WORKSPACE_READ_TOOLS)
+    skill_catalog = skill_registry.catalog(workspace_root) if skill_registry else []
+    tools_desc = "Available read tools:\n" + describe_tools(
+        *WORKSPACE_READ_TOOLS, *(("use_skill",) if skill_catalog else ())
+    )
     if allow_mutations:
         tools_desc += (
             "\nMutating tools (each requires a separate approval):\n" + describe_tools(*WORKSPACE_EDIT_TOOLS, "run_command")
@@ -644,6 +653,8 @@ async def run_workspace_chat_turn(
         "Never invent file contents or command output — read files first with `read_file` or `search_text`. "
         "Once you have enough context or after proposing a mutating action, return `done` or the mutating tool JSON.\n\n"
         + tools_desc
+        + skills_catalog_prompt(skill_catalog)
+        + (mcp.prompt() if mcp else "")
     )
 
     mentioned_block = (
@@ -677,6 +688,11 @@ async def run_workspace_chat_turn(
         "is_fallback": False,
     }
     sent_meta = False
+
+    for note in mcp.notes if mcp else ():
+        entry = {"step": 0, "tool": "mcp", "summary": note}
+        tool_trace.append(entry)
+        yield {"type": "tool_log", **entry}
 
     for step in range(1, max_steps + 1):
         if step == max_steps and tool_trace:
@@ -741,6 +757,53 @@ async def run_workspace_chat_turn(
             yield {"type": "tool_log", **entry}
             context_messages.append({"role": "assistant", "content": step_reply})
             context_messages.append({"role": "user", "content": f"Tool result (search_text):\n{obs_json}"})
+            continue
+
+        if tool == "use_skill" and skill_catalog:
+            summary, observation = use_skill_observation(skill_registry, str(decision.get("name") or ""), workspace_root)
+            entry = {"step": step, "tool": "use_skill", "summary": summary}
+            tool_trace.append(entry)
+            yield {"type": "tool_log", **entry}
+            context_messages.append({"role": "assistant", "content": step_reply})
+            context_messages.append({"role": "user", "content": f"Tool result (use_skill):\n{observation}"})
+            continue
+
+        if tool == "mcp":
+            if mcp is None or not mcp.active:
+                context_messages.append({"role": "assistant", "content": step_reply})
+                context_messages.append({"role": "user", "content": "Tool error (mcp): no MCP servers are connected to this chat."})
+                continue
+            outcome = await run_mcp_decision(
+                mcp, decision, conversation_id=conversation_id,
+                allow_mutations=allow_mutations, workspace_root=str(workspace_root),
+            )
+            entry = {"step": step, "tool": "mcp", "summary": outcome.summary}
+            tool_trace.append(entry)
+            yield {"type": "tool_log", **entry}
+            if outcome.kind == "pending" and outcome.action is not None:
+                action = outcome.action
+                pending_actions.append(action)
+                yield {"type": "pending_action", "action": action}
+                answer = (f"{action['reason']}\n\n" if action["reason"] else "") + (
+                    f"Proposed MCP tool `{action['args']['server']} › {action['args']['name']}`. "
+                    "Review the arguments below and click **Approve** to run it."
+                )
+                yield {"type": "delta", "content": answer}
+                yield {
+                    "type": "done",
+                    "content": answer,
+                    **last_meta,
+                    "latency_ms": 0.0,
+                    "total_tokens": 0,
+                    "meta": {
+                        "workspace_root": str(workspace_root),
+                        "tool_trace": tool_trace,
+                        "pending_actions": pending_actions,
+                    },
+                }
+                return
+            context_messages.append({"role": "assistant", "content": step_reply})
+            context_messages.append(mcp_observation_message(outcome, decision))
             continue
 
         if tool == "read_file":

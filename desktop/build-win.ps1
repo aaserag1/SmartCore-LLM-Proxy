@@ -50,6 +50,13 @@ try {
         --hidden-import web_bridge `
         --hidden-import workspace_agent `
         --hidden-import computer_agent `
+        --hidden-import agent_protocol `
+        --hidden-import command_runner `
+        --hidden-import skills `
+        --hidden-import studio_skills_routes `
+        --hidden-import mcp_client `
+        --hidden-import mcp_agent `
+        --hidden-import studio_mcp_routes `
         --hidden-import websockets `
         --hidden-import playwright `
         --hidden-import playwright.async_api `
